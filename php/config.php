@@ -96,7 +96,7 @@ define('DB_HOST',   getenv('DB_HOST') ?: ($_ENV['DB_HOST'] ?? 'localhost'));
 define('DB_PORT',   (int)(getenv('DB_PORT') ?: ($_ENV['DB_PORT'] ?? 3306)));
 define('DB_USER',   getenv('DB_USER') ?: ($_ENV['DB_USER'] ?? 'root'));
 define('DB_PASS',   getenv('DB_PASS') ?: ($_ENV['DB_PASS'] ?? ''));
-define('DB_NAME',   getenv('DB_NAME') ?: ($_ENV['DB_NAME'] ?? 'alert'));
+define('DB_NAME',   getenv('DB_NAME') ?: ($_ENV['DB_NAME'] ?? 'defaultdb'));
 
 define('SMTP_HOST', getenv('SMTP_HOST') ?: ($_ENV['SMTP_HOST'] ?? 'smtp.gmail.com'));
 define('SMTP_PORT', (int)(getenv('SMTP_PORT') ?: ($_ENV['SMTP_PORT'] ?? 587)));
@@ -111,25 +111,19 @@ define('TOKEN_EXPIRY', 3600);
 // ==========================================
 // --- DATABASE CONNECTION ---
 // ==========================================
-$conn = mysqli_init();
-$conn->options(MYSQLI_OPT_CONNECT_TIMEOUT, 5);
-
-$db_persistent_host = (strpos(DB_HOST, 'p:') === 0) ? DB_HOST : ('p:' . DB_HOST);
-
-if (DB_PORT !== 3306 || strpos(DB_HOST, 'aivencloud.com') !== false) {
-    $conn->options(MYSQLI_OPT_SSL_VERIFY_SERVER_CERT, false);
-    $conn->ssl_set(NULL, NULL, NULL, NULL, NULL);
-    $connected = @$conn->real_connect($db_persistent_host, DB_USER, DB_PASS, DB_NAME, DB_PORT, NULL, MYSQLI_CLIENT_SSL);
-} else {
-    $connected = @$conn->real_connect($db_persistent_host, DB_USER, DB_PASS, DB_NAME, DB_PORT);
+try {
+    $pdo = new PDO(
+        "pgsql:host=" . DB_HOST . ";port=" . DB_PORT . ";dbname=" . DB_NAME . ";sslmode=require",
+        DB_USER, DB_PASS,
+        [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+         PDO::ATTR_TIMEOUT => 5]
+    );
+} catch (PDOException $e) {
+    error_log($e->getMessage());
+    http_response_code(500);
+    exit('Database unavailable');
 }
-
-if (!$connected) {
-    error_log("Database connection failed: " . mysqli_connect_error());
-    die(json_encode(["success" => false, "message" => "Database connection unavailable."]));
-}
-
-$conn->set_charset("utf8mb4");
 
 date_default_timezone_set('Asia/Manila');
-$conn->query("SET time_zone = '+08:00'");
+$pdo->exec("SET TIME ZONE 'Asia/Manila'");
