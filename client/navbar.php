@@ -6,11 +6,9 @@ require_once '../php/config.php';
 $s_user_id = (int)($_SESSION['user_id'] ?? 0);
 
 // Fetch UI preferences and role
-$s_stmt = $conn->prepare("SELECT u.username, u.first_name, u.role, p.theme, p.font_size, p.profile_photo FROM users u LEFT JOIN user_profiles p ON u.id = p.user_id WHERE u.id = ?");
-$s_stmt->bind_param("i", $s_user_id);
-$s_stmt->execute();
-$s_prefs = $s_stmt->get_result()->fetch_assoc() ?? [];
-$s_stmt->close();
+$s_stmt = $pdo->prepare("SELECT u.username, u.first_name, u.role, p.theme, p.font_size, p.profile_photo FROM users u LEFT JOIN user_profiles p ON u.id = p.user_id WHERE u.id = ?");
+$s_stmt->execute([$s_user_id]);
+$s_prefs = $s_stmt->fetch() ?: [];
 
 $user_role = $s_prefs['role'] ?? ($_SESSION['role'] ?? 'user');
 $is_admin  = in_array($user_role, ['superadmin', 'admin']);

@@ -4,7 +4,7 @@ require_once '../php/config.php';
 require_once '../php/auth.php';
 
 if (!isset($auth)) { 
-    $auth = new Auth($conn); 
+    $auth = new Auth($pdo); 
 }
 
 if (!$auth->is_logged_in()) {
@@ -16,13 +16,11 @@ $user_id = (int)($_SESSION['user_id'] ?? 0);
 $my_brgy = trim($_SESSION['barangay'] ?? '');
 
 if (empty($my_brgy) && $user_id > 0) {
-    $stmt = $conn->prepare("SELECT barangay FROM users WHERE id = ?");
-    $stmt->bind_param("i", $user_id);
-    $stmt->execute();
-    $res = $stmt->get_result()->fetch_assoc();
+    $stmt = $pdo->prepare("SELECT barangay FROM users WHERE id = ?");
+    $stmt->execute([$user_id]);
+    $res = $stmt->fetch();
     $my_brgy = trim($res['barangay'] ?? '');
     $_SESSION['barangay'] = $my_brgy;
-    $stmt->close();
 }
 
 $target_brgy = $my_brgy;
@@ -31,56 +29,53 @@ $like_brgy   = '%' . $target_brgy . '%';
 // 1. Fetch Archive Vault Incidents
 $query = "
     SELECT i.id, i.barangay, i.incident_type, i.severity, i.latitude, i.longitude, i.created_at, i.image_path,
-    DATE_FORMAT(i.created_at, '%b %d, %Y - %h:%i %p') as date_str,
-    DATE_FORMAT(i.created_at, '%h:%i %p') as reported_time,
-    (SELECT DATE_FORMAT(il.created_at, '%h:%i %p') FROM incident_logs il WHERE il.incident_id = i.id AND (LOWER(il.log_message) LIKE '%on scene%' OR LOWER(il.log_message) LIKE '%on-scene%') ORDER BY il.created_at ASC LIMIT 1) as arrived_time,
-    (SELECT DATE_FORMAT(il.created_at, '%h:%i %p') FROM incident_logs il WHERE il.incident_id = i.id AND LOWER(il.log_message) LIKE '%resolved%' ORDER BY il.created_at DESC LIMIT 1) as resolved_time,
-    (SELECT TIMESTAMPDIFF(MINUTE, i.created_at, il.created_at) FROM incident_logs il WHERE il.incident_id = i.id AND LOWER(il.log_message) LIKE '%resolved%' ORDER BY il.created_at DESC LIMIT 1) as duration_minutes,
-    (SELECT GROUP_CONCAT(CONCAT(DATE_FORMAT(il.created_at, '%h:%i %p'), '|-|', IFNULL(u.username, 'System'), '|-|', il.log_message) SEPARATOR '|||') 
+    to_char(i.created_at, 'Mon DD, YYYY - HH12:MI AM') as date_str,
+    to_char(i.created_at, 'HH12:MI AM') as reported_time,
+    (SELECT to_char(il.created_at, 'HH12:MI AM') FROM incident_logs il WHERE il.incident_id = i.id AND (LOWER(il.log_message) LIKE '%on scene%' OR LOWER(il.log_message) LIKE '%on-scene%') ORDER BY il.created_at ASC LIMIT 1) as arrived_time,
+    (SELECT to_char(il.created_at, 'HH12:MI AM') FROM incident_logs il WHERE il.incident_id = i.id AND LOWER(il.log_message) LIKE '%resolved%' ORDER BY il.created_at DESC LIMIT 1) as resolved_time,
+    (SELECT trunc(extract(epoch FROM (il.created_at - i.created_at)) / 60)::int FROM incident_logs il WHERE il.incident_id = i.id AND LOWER(il.log_message) LIKE '%resolved%' ORDER BY il.created_at DESC LIMIT 1) as duration_minutes,
+    (SELECT string_agg(to_char(il.created_at, 'HH12:MI AM') || '|-|' || COALESCE(u.username, 'System') || '|-|' || il.log_message, '|||' ORDER BY il.created_at ASC, il.id ASC) 
      FROM incident_logs il 
      LEFT JOIN users u ON il.user_id = u.id 
-     WHERE il.incident_id = i.id ORDER BY il.created_at ASC) as all_logs,
+     WHERE il.incident_id = i.id) as all_logs,
     (SELECT il.log_message FROM incident_logs il WHERE il.incident_id = i.id ORDER BY il.created_at ASC LIMIT 1) as initial_reporter_log
     FROM incidents i
-    WHERE i.status IN ('archived', 'resolved') 
-      AND (i.barangay = ? OR i.barangay LIKE ?)
+    WHERE lower(i.status) IN ('archived', 'resolved') 
+      AND (lower(i.barangay) = lower(?) OR i.barangay ILIKE ?)
     ORDER BY i.created_at DESC";
 
-$stmt = $conn->prepare($query);
-$stmt->bind_param("ss", $target_brgy, $like_brgy);
-$stmt->execute();
-$result = $stmt->get_result();
+$stmt = $pdo->prepare($query);
+$stmt->execute([$target_brgy, $like_brgy]);
+$result = $stmt->fetchAll();
 
 $incidents = [];
 $type_counts = [];
 
-while ($row = $result->fetch_assoc()) {
+foreach ($result as $row) {
     $incidents[] = $row;
     $type = $row['incident_type'] ?? 'Other';
     $type_counts[$type] = ($type_counts[$type] ?? 0) + 1;
 }
-$stmt->close();
 
 // 2. Fetch Rejection Audit Records & Breakdown
 $bin_query = "
     SELECT i.id, i.barangay, i.incident_type, i.severity, i.latitude, i.longitude, i.created_at, i.image_path, i.admin_remarks,
-    DATE_FORMAT(i.created_at, '%b %d, %Y - %h:%i %p') as date_str,
+    to_char(i.created_at, 'Mon DD, YYYY - HH12:MI AM') as date_str,
     sr.reason as spam_reason,
     (SELECT il.log_message FROM incident_logs il WHERE il.incident_id = i.id ORDER BY il.created_at ASC LIMIT 1) as initial_reporter_log,
-    (SELECT GROUP_CONCAT(CONCAT(DATE_FORMAT(il.created_at, '%h:%i %p'), '|-|', IFNULL(u.username, 'System'), '|-|', il.log_message) SEPARATOR '|||') 
+    (SELECT string_agg(to_char(il.created_at, 'HH12:MI AM') || '|-|' || COALESCE(u.username, 'System') || '|-|' || il.log_message, '|||' ORDER BY il.created_at ASC, il.id ASC) 
      FROM incident_logs il 
      LEFT JOIN users u ON il.user_id = u.id 
-     WHERE il.incident_id = i.id ORDER BY il.created_at ASC) as all_logs
+     WHERE il.incident_id = i.id) as all_logs
     FROM incidents i
     LEFT JOIN spam_reports sr ON sr.incident_id = i.id
-    WHERE i.status = 'rejected'
-      AND (i.barangay = ? OR i.barangay LIKE ?)
+    WHERE lower(i.status) = 'rejected'
+      AND (lower(i.barangay) = lower(?) OR i.barangay ILIKE ?)
     ORDER BY i.created_at DESC";
 
-$b_stmt = $conn->prepare($bin_query);
-$b_stmt->bind_param("ss", $target_brgy, $like_brgy);
-$b_stmt->execute();
-$b_res = $b_stmt->get_result();
+$b_stmt = $pdo->prepare($bin_query);
+$b_stmt->execute([$target_brgy, $like_brgy]);
+$b_res = $b_stmt->fetchAll();
 
 $rejected_incidents = [];
 $rejection_categories = [
@@ -92,7 +87,7 @@ $rejection_categories = [
     'Other / Unspecified'    => 0
 ];
 
-while ($brow = $b_res->fetch_assoc()) {
+foreach ($b_res as $brow) {
     $rejected_incidents[] = $brow;
     $combined_reason = ($brow['admin_remarks'] ?? '') . ' ' . ($brow['spam_reason'] ?? '');
     
@@ -108,7 +103,6 @@ while ($brow = $b_res->fetch_assoc()) {
         $rejection_categories['Other / Unspecified']++;
     }
 }
-$b_stmt->close();
 
 $total_rejections = count($rejected_incidents);
 

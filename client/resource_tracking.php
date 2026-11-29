@@ -3,7 +3,7 @@ session_start();
 require_once '../php/config.php';
 require_once '../php/auth.php';
 
-if (!isset($auth) || !($auth instanceof Auth)) { $auth = new Auth($conn); }
+if (!isset($auth) || !($auth instanceof Auth)) { $auth = new Auth($pdo); }
 
 if (!$auth->is_logged_in()) {
     header("Location: ../php/login.php");
@@ -14,19 +14,18 @@ $role = $_SESSION['role'];
 $user_id = $_SESSION['user_id'];
 
 // --- GET LOCAL BARANGAY ---
-$u_stmt = $conn->prepare("SELECT barangay FROM users WHERE id = ?");
-$u_stmt->bind_param("i", $user_id);
-$u_stmt->execute();
-$u_data = $u_stmt->get_result()->fetch_assoc();
-$u_stmt->close();
+$u_stmt = $pdo->prepare("SELECT barangay FROM users WHERE id = ?");
+$u_stmt->execute([$user_id]);
+$u_data = $u_stmt->fetch();
 $my_brgy = trim($u_data['barangay'] ?? '');
-$safe_brgy = $conn->real_escape_string($my_brgy);
 
 $team_filter = "";
+$team_params = [];
 if ($role === 'admin' || $role === 'barangay_admin') {
     if ($my_brgy !== '') {
         // Exact sector match only (Burol is not Burol I/II/III)
-        $team_filter = " AND LOWER(TRIM(assigned_barangay)) = LOWER('$safe_brgy') ";
+        $team_filter = " AND LOWER(TRIM(assigned_barangay)) = LOWER(?) ";
+        $team_params = [$my_brgy];
     } else {
         // No barangay on the account: show nothing rather than everything
         $team_filter = " AND 1=0 ";
@@ -34,28 +33,28 @@ if ($role === 'admin' || $role === 'barangay_admin') {
 }
 
 // --- FETCH KPI DATA ---
-$res_total = $conn->query("SELECT COUNT(*) as count FROM response_teams WHERE 1=1 $team_filter");
-$total_teams = $res_total->fetch_assoc()['count'] ?? 0;
-
-$res_avail = $conn->query("SELECT COUNT(*) as count FROM response_teams WHERE LOWER(TRIM(status)) = 'operational' $team_filter");
-$avail_teams = $res_avail->fetch_assoc()['count'] ?? 0;
-
-$res_dep = $conn->query("SELECT COUNT(*) as count FROM response_teams WHERE LOWER(TRIM(status)) IN ('deployed', 'on-scene', 'dispatched') $team_filter");
-$dep_teams = $res_dep->fetch_assoc()['count'] ?? 0;
-
-$res_maint = $conn->query("SELECT COUNT(*) as count FROM response_teams WHERE LOWER(TRIM(status)) = 'maintenance' $team_filter");
-$maint_teams = $res_maint->fetch_assoc()['count'] ?? 0;
+$teamCount = function (string $extra) use ($pdo, $team_filter, $team_params): int {
+    $st = $pdo->prepare("SELECT COUNT(*) AS cnt FROM response_teams WHERE 1=1 $extra $team_filter");
+    $st->execute($team_params);
+    return (int)$st->fetchColumn();
+};
+$total_teams = $teamCount("");
+$avail_teams = $teamCount("AND LOWER(TRIM(status)) = 'operational'");
+$dep_teams   = $teamCount("AND LOWER(TRIM(status)) IN ('deployed', 'on-scene', 'dispatched')");
+$maint_teams = $teamCount("AND LOWER(TRIM(status)) = 'maintenance'");
 
 // --- FETCH ALL TEAMS FOR THE TABLE AND HOVER LISTS ---
-$teams_query = "SELECT * FROM response_teams WHERE 1=1 $team_filter ORDER BY status ASC, team_type ASC";
-$teams_result = $conn->query($teams_query);
+// team_type was a MySQL ENUM, which sorts by definition order (Medic, Fire, Rescue, Police)
+$teams_stmt = $pdo->prepare("SELECT * FROM response_teams WHERE 1=1 $team_filter ORDER BY status ASC,
+    CASE team_type WHEN 'Medic' THEN 1 WHEN 'Fire' THEN 2 WHEN 'Rescue' THEN 3 WHEN 'Police' THEN 4 ELSE 5 END ASC");
+$teams_stmt->execute($team_params);
 $teams = [];
 $avail_list = [];
 $dep_list = [];
 $maint_list = [];
 
-if ($teams_result && $teams_result->num_rows > 0) {
-    $teams = $teams_result->fetch_all(MYSQLI_ASSOC);
+$teams = $teams_stmt->fetchAll();
+if (!empty($teams)) {
     foreach($teams as $t) {
         $stat = strtolower(trim($t['status']));
         if($stat === 'operational') $avail_list[] = $t;

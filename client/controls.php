@@ -14,41 +14,31 @@ if (strcasecmp($s_barangay, 'Burol Main') === 0) { $s_barangay = 'Burol'; }
 $alt_barangay = (strcasecmp($s_barangay, 'Burol') === 0) ? 'Burol Main' : $s_barangay;
 
 // Fetch Announcements
-$chk_ab = $conn->query("SHOW COLUMNS FROM announcements LIKE 'target_barangay'");
-if ($chk_ab && $chk_ab->num_rows === 0) {
-    $conn->query("ALTER TABLE announcements ADD COLUMN target_barangay VARCHAR(100) NULL DEFAULT NULL");
-}
+$pdo->exec("ALTER TABLE announcements ADD COLUMN IF NOT EXISTS target_barangay VARCHAR(100) NULL DEFAULT NULL");
 
-$ann_stmt = $conn->prepare("
+$ann_stmt = $pdo->prepare("
     SELECT * FROM announcements 
     WHERE author_id = ? 
        OR LOWER(TRIM(target_barangay)) = LOWER(?) 
        OR LOWER(TRIM(target_barangay)) = LOWER(?)
     ORDER BY created_at DESC
 ");
-$ann_stmt->bind_param("iss", $s_user_id, $s_barangay, $alt_barangay);
-$ann_stmt->execute();
-$announcements = $ann_stmt->get_result()->fetch_all(MYSQLI_ASSOC);
-$ann_stmt->close();
+$ann_stmt->execute([$s_user_id, $s_barangay, $alt_barangay]);
+$announcements = $ann_stmt->fetchAll();
 
 // Fetch Geofenced Broadcast History for this Barangay
-$chk_t = $conn->query("SHOW COLUMNS FROM broadcasts LIKE 'target_barangay'");
-if ($chk_t && $chk_t->num_rows === 0) {
-    $conn->query("ALTER TABLE broadcasts ADD COLUMN target_barangay VARCHAR(100) NULL DEFAULT NULL");
-}
+$pdo->exec("ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS target_barangay VARCHAR(100) NULL DEFAULT NULL");
 
-$b_stmt = $conn->prepare("
-    SELECT *, DATE_FORMAT(created_at, '%M %d, %Y - %h:%i %p') as date_str 
+$b_stmt = $pdo->prepare("
+    SELECT *, to_char(created_at, 'FMMonth DD, YYYY - HH12:MI AM') as date_str 
     FROM broadcasts 
     WHERE LOWER(TRIM(target_barangay)) = LOWER(?) 
        OR LOWER(TRIM(target_barangay)) = LOWER(?)
     ORDER BY created_at DESC 
     LIMIT 30
 ");
-$b_stmt->bind_param("ss", $s_barangay, $alt_barangay);
-$b_stmt->execute();
-$broadcast_history = $b_stmt->get_result()->fetch_all(MYSQLI_ASSOC);
-$b_stmt->close();
+$b_stmt->execute([$s_barangay, $alt_barangay]);
+$broadcast_history = $b_stmt->fetchAll();
 
 $current_page = 'controls.php';
 ?>

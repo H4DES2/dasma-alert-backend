@@ -6,7 +6,7 @@ require_once '../php/config.php';
 require_once '../php/auth.php';
 
 if (!isset($auth) || !($auth instanceof Auth)) { 
-    $auth = new Auth($conn); 
+    $auth = new Auth($pdo); 
 }
 // Allow barangay admins and general admins
 $allowed_roles = ['admin', 'brgy_admin', 'barangay', 'secretary', 'staff'];
@@ -70,23 +70,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_FILES['profile_photo'])) {
         $secure_url = $json_res['secure_url'];
 
         // Upsert user_profiles record
-        $check = $conn->prepare("SELECT user_id FROM user_profiles WHERE user_id = ?");
-        $check->bind_param("i", $user_id);
-        $check->execute();
-        $has_profile = $check->get_result()->num_rows > 0;
-        $check->close();
-
-        if ($has_profile) {
-            $up = $conn->prepare("UPDATE user_profiles SET profile_photo = ? WHERE user_id = ?");
-            $up->bind_param("si", $secure_url, $user_id);
-            $up->execute();
-            $up->close();
-        } else {
-            $ins = $conn->prepare("INSERT INTO user_profiles (user_id, profile_photo) VALUES (?, ?)");
-            $ins->bind_param("is", $user_id, $secure_url);
-            $ins->execute();
-            $ins->close();
-        }
+        $up = $pdo->prepare("INSERT INTO user_profiles (user_id, profile_photo) VALUES (?, ?)
+                             ON CONFLICT (user_id) DO UPDATE SET profile_photo = EXCLUDED.profile_photo");
+        $up->execute([$user_id, $secure_url]);
 
         $_SESSION['profile_photo'] = $secure_url;
         echo json_encode(['success' => true, 'photo_url' => $secure_url]);
@@ -109,36 +95,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     $barangay = trim($_POST['barangay'] ?? '');
 
     // Update users table
-    $u_stmt = $conn->prepare("UPDATE users SET first_name = ?, last_name = ?, barangay = ? WHERE id = ?");
-    $u_stmt->bind_param("sssi", $first_name, $last_name, $barangay, $user_id);
-    $u_stmt->execute();
-    $u_stmt->close();
+    $u_stmt = $pdo->prepare("UPDATE users SET first_name = ?, last_name = ?, barangay = ? WHERE id = ?");
+    $u_stmt->execute([$first_name, $last_name, $barangay, $user_id]);
 
     // Upsert user_profiles table
-    $p_stmt = $conn->prepare("
+    $p_stmt = $pdo->prepare("
         INSERT INTO user_profiles (user_id, phone_number, position) 
         VALUES (?, ?, ?)
-        ON DUPLICATE KEY UPDATE phone_number = VALUES(phone_number), position = VALUES(position)
+        ON CONFLICT (user_id) DO UPDATE SET phone_number = EXCLUDED.phone_number, position = EXCLUDED.position
     ");
-    $p_stmt->bind_param("iss", $user_id, $phone, $position);
-    $p_stmt->execute();
-    $p_stmt->close();
+    $p_stmt->execute([$user_id, $phone, $position]);
 
     echo json_encode(['success' => true, 'message' => 'Profile updated successfully']);
     exit();
 }
 
 // Fetch user data
-$stmt = $conn->prepare("
+$stmt = $pdo->prepare("
     SELECT u.*, p.profile_photo, p.phone_number, p.radio_callsign, p.position, p.theme, p.font_size
     FROM users u
     LEFT JOIN user_profiles p ON u.id = p.user_id
     WHERE u.id = ?
 ");
-$stmt->bind_param("i", $user_id);
-$stmt->execute();
-$user = $stmt->get_result()->fetch_assoc();
-$stmt->close();
+$stmt->execute([$user_id]);
+$user = $stmt->fetch() ?: [];
 
 $assigned_brgy = $user['barangay'] ?? '';
 $raw_photo = trim($user['profile_photo'] ?? '');
@@ -220,13 +200,11 @@ if (!empty($raw_photo) && $raw_photo !== 'NULL') {
                         <select id="barangay">
                             <option value="" disabled <?php echo empty($assigned_brgy) ? 'selected' : ''; ?>>Select a Barangay</option>
                             <?php
-                            $b_res = $conn->query("SELECT name FROM barangays WHERE status = 'active' ORDER BY name ASC");
-                            if ($b_res) {
-                                while ($row = $b_res->fetch_assoc()) {
-                                    $brgy = $row['name'];
-                                    $selected = ($assigned_brgy === $brgy) ? 'selected' : '';
-                                    echo "<option value=\"$brgy\" $selected>$brgy</option>";
-                                }
+                            $b_res = $pdo->query("SELECT name FROM barangays WHERE lower(status) = 'active' ORDER BY name ASC");
+                            foreach ($b_res->fetchAll() as $row) {
+                                $brgy = $row['name'];
+                                $selected = ($assigned_brgy === $brgy) ? 'selected' : '';
+                                echo "<option value=\"$brgy\" $selected>$brgy</option>";
                             }
                             ?>
                         </select>

@@ -3,7 +3,7 @@ session_start();
 require_once '../php/config.php';
 require_once '../php/auth.php';
 
-if (!isset($auth)) { $auth = new Auth($conn); }
+if (!isset($auth)) { $auth = new Auth($pdo); }
 
 if (!$auth->isAdmin()) {
     header("Location: ../php/login.php");
@@ -14,11 +14,9 @@ $role = $_SESSION['role'];
 $user_id = $_SESSION['user_id'];
 
 // 🚀 ROBUST JURISDICTION FETCH WITH ALIASES
-$stmt = $conn->prepare("SELECT barangay FROM users WHERE id = ?");
-$stmt->bind_param("i", $user_id);
-$stmt->execute();
-$u_data = $stmt->get_result()->fetch_assoc();
-$stmt->close();
+$stmt = $pdo->prepare("SELECT barangay FROM users WHERE id = ?");
+$stmt->execute([$user_id]);
+$u_data = $stmt->fetch();
 
 $raw_assigned_brgy = trim($u_data['barangay'] ?? '');
 $locationAliases = [
@@ -39,12 +37,11 @@ if (strcasecmp($assigned_brgy, 'Burol Main') === 0) {
 
 // 🚀 ROLE-BASED QUERY FIX: Superadmins see all, Admins see their sector
 if ($role === 'superadmin') {
-    $evac_centers = $conn->query("SELECT * FROM evacuation_centers ORDER BY name ASC");
+    $evac_rows = $pdo->query("SELECT id, name, barangay, capacity, current_occupants, status, facility_type FROM evacuation_centers ORDER BY name ASC")->fetchAll();
 } else {
-    $stmt = $conn->prepare("SELECT * FROM evacuation_centers WHERE TRIM(barangay) = ? ORDER BY name ASC");
-    $stmt->bind_param("s", $assigned_brgy);
-    $stmt->execute();
-    $evac_centers = $stmt->get_result();
+    $stmt = $pdo->prepare("SELECT id, name, barangay, capacity, current_occupants, status, facility_type FROM evacuation_centers WHERE lower(trim(barangay)) = lower(?) ORDER BY name ASC");
+    $stmt->execute([$assigned_brgy]);
+    $evac_rows = $stmt->fetchAll();
 }
 ?>
 <!DOCTYPE html>
@@ -93,8 +90,8 @@ if ($role === 'superadmin') {
                         </tr>
                     </thead>
                     <tbody>
-                        <?php if ($evac_centers && $evac_centers->num_rows > 0): ?>
-                            <?php while($row = $evac_centers->fetch_assoc()): 
+                        <?php if (!empty($evac_rows)): ?>
+                            <?php foreach($evac_rows as $row): 
                                 $capacity = max(1, $row['capacity']); 
                                 $pct = min(100, max(0, ($row['current_occupants'] / $capacity) * 100));
                                 
@@ -139,7 +136,7 @@ if ($role === 'superadmin') {
                                     </button>
                                 </td>
                             </tr>
-                            <?php endwhile; ?>
+                            <?php endforeach; ?>
                         <?php elseif ($role !== 'superadmin' && !$assigned_brgy): ?>
                             <tr><td colspan="4" style="text-align:center; padding: 50px; color: #888; font-weight: 600;">Please set your Assigned Barangay in your Profile to view local shelters.</td></tr>
                         <?php else: ?>
