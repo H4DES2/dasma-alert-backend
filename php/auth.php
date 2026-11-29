@@ -1,26 +1,28 @@
 <?php
 require_once __DIR__ . '/config.php';
-global $conn;
+global $pdo;
 
 class Auth {
-    private $conn;
+    private $pdo;
 
     public function __construct($database_connection = null) {
-        global $conn;
-        $this->conn = ($database_connection instanceof mysqli) ? $database_connection : $conn;
-        
-        if ($this->conn instanceof mysqli) {
+        global $pdo;
+        $this->pdo = ($database_connection instanceof PDO) ? $database_connection : $pdo;
+
+        if ($this->pdo instanceof PDO) {
             $this->ensureTables();
         }
-    }    private function ensureTables() {
-        $this->conn->query("CREATE TABLE IF NOT EXISTS login_attempts (
-            id INT AUTO_INCREMENT PRIMARY KEY,
+    }
+
+    private function ensureTables() {
+        $this->pdo->exec("CREATE TABLE IF NOT EXISTS login_attempts (
+            id SERIAL PRIMARY KEY,
             identifier VARCHAR(64) NOT NULL UNIQUE,
-            attempt_count INT NOT NULL DEFAULT 1,
-            first_attempt INT NOT NULL,
-            last_attempt INT NOT NULL,
-            INDEX(identifier)
+            attempt_count INTEGER NOT NULL DEFAULT 1,
+            first_attempt INTEGER NOT NULL,
+            last_attempt INTEGER NOT NULL
         )");
+        $this->pdo->exec("CREATE INDEX IF NOT EXISTS idx_login_attempts_identifier ON login_attempts (identifier)");
     }
 
     // PATCH: Minimum 8-char password length enforced
@@ -37,16 +39,25 @@ class Auth {
 
         $hash = password_hash($password, PASSWORD_DEFAULT);
 
-        // Web registrations are 'user' role, 'pending' status
-        $stmt = $this->conn->prepare("INSERT INTO users (username, email, password, role, status, first_name, last_name, phone_number) VALUES (?, ?, ?, 'user', 'pending', ?, ?, ?)");
-        $stmt->bind_param("ssssss", $username, $email, $hash, $first_name, $last_name, $mobile);
-
-        if ($stmt->execute()) {
-            $stmt->close();
+        try {
+            // Web registrations are 'user' role, 'pending' status
+            $stmt = $this->pdo->prepare(
+                "INSERT INTO users (username, email, password, role, status, first_name, last_name, phone_number)
+                 VALUES (:username, :email, :password, 'user', 'pending', :first_name, :last_name, :phone_number)"
+            );
+            $stmt->execute([
+                ':username' => $username,
+                ':email' => $email,
+                ':password' => $hash,
+                ':first_name' => $first_name,
+                ':last_name' => $last_name,
+                ':phone_number' => $mobile,
+            ]);
             return ['success' => true, 'message' => 'Account created! Pending approval.'];
+        } catch (PDOException $e) {
+            error_log($e->getMessage());
+            return ['success' => false, 'message' => 'DB Error or Username/Email already taken.'];
         }
-        $stmt->close();
-        return ['success' => false, 'message' => 'DB Error or Username/Email already taken.'];
     }
 
     public function login($username, $password) {
@@ -59,31 +70,25 @@ class Auth {
         $max_attempts = 5;
 
         // 1. Check persistent server-side attempts
-        $stmt = $this->conn->prepare("SELECT attempt_count, first_attempt FROM login_attempts WHERE identifier = ?");
-        $stmt->bind_param("s", $identifier);
-        $stmt->execute();
-        $attempt_data = $stmt->get_result()->fetch_assoc();
-        $stmt->close();
+        $stmt = $this->pdo->prepare("SELECT attempt_count, first_attempt FROM login_attempts WHERE identifier = :identifier");
+        $stmt->execute([':identifier' => $identifier]);
+        $attempt_data = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($attempt_data) {
-            if ($now - $attempt_data['first_attempt'] > $lockout_window) {
+            if ($now - (int)$attempt_data['first_attempt'] > $lockout_window) {
                 // Window expired: Reset counter
-                $del = $this->conn->prepare("DELETE FROM login_attempts WHERE identifier = ?");
-                $del->bind_param("s", $identifier);
-                $del->execute();
-                $del->close();
-            } elseif ($attempt_data['attempt_count'] >= $max_attempts) {
-                $wait = $lockout_window - ($now - $attempt_data['first_attempt']);
+                $del = $this->pdo->prepare("DELETE FROM login_attempts WHERE identifier = :identifier");
+                $del->execute([':identifier' => $identifier]);
+            } elseif ((int)$attempt_data['attempt_count'] >= $max_attempts) {
+                $wait = $lockout_window - ($now - (int)$attempt_data['first_attempt']);
                 return ['success' => false, 'message' => "Too many failed attempts. Please try again in " . ceil($wait / 60) . " minute(s)."];
             }
         }
 
         // 2. Query user
-        $stmt = $this->conn->prepare("SELECT id, username, password, role, status FROM users WHERE username = ?");
-        $stmt->bind_param("s", $username);
-        $stmt->execute();
-        $user = $stmt->get_result()->fetch_assoc();
-        $stmt->close();
+        $stmt = $this->pdo->prepare("SELECT id, username, password, role, status FROM users WHERE username = :username");
+        $stmt->execute([':username' => $username]);
+        $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
         // 3. Timing Attack Mitigation: Always run bcrypt even if user doesn't exist
         $dummy_hash = '$2y$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUUUVWXYZ12345';
@@ -92,10 +97,8 @@ class Auth {
 
         if ($user && $is_password_valid) {
             // Clear attempts on success
-            $del = $this->conn->prepare("DELETE FROM login_attempts WHERE identifier = ?");
-            $del->bind_param("s", $identifier);
-            $del->execute();
-            $del->close();
+            $del = $this->pdo->prepare("DELETE FROM login_attempts WHERE identifier = :identifier");
+            $del->execute([':identifier' => $identifier]);
 
             if (isset($user['status']) && $user['status'] === 'Suspended') {
                 return ['success' => false, 'message' => 'This account has been suspended. Please contact CDRRMO Admin.'];
@@ -115,12 +118,18 @@ class Auth {
         }
 
         // 4. Increment persistent attempts on failure
-        $upd = $this->conn->prepare("INSERT INTO login_attempts (identifier, attempt_count, first_attempt, last_attempt) 
-                                     VALUES (?, 1, ?, ?) 
-                                     ON DUPLICATE KEY UPDATE attempt_count = attempt_count + 1, last_attempt = VALUES(last_attempt)");
-        $upd->bind_param("sii", $identifier, $now, $now);
-        $upd->execute();
-        $upd->close();
+        $upd = $this->pdo->prepare(
+            "INSERT INTO login_attempts (identifier, attempt_count, first_attempt, last_attempt)
+             VALUES (:identifier, 1, :first_attempt, :last_attempt)
+             ON CONFLICT (identifier) DO UPDATE
+             SET attempt_count = login_attempts.attempt_count + 1,
+                 last_attempt = EXCLUDED.last_attempt"
+        );
+        $upd->execute([
+            ':identifier' => $identifier,
+            ':first_attempt' => $now,
+            ':last_attempt' => $now,
+        ]);
 
         return ['success' => false, 'message' => 'Invalid username or password'];
     }
@@ -150,35 +159,33 @@ class Auth {
 
     // PATCH: Password reset with timing side-channel padding
     public function requestPasswordReset($email) {
-        $stmt = $this->conn->prepare("SELECT id, username FROM users WHERE email = ?");
-        $stmt->bind_param("s", $email);
-        $stmt->execute();
-        $user = $stmt->get_result()->fetch_assoc();
-        $stmt->close();
+        $stmt = $this->pdo->prepare("SELECT id, username FROM users WHERE email = :email");
+        $stmt->execute([':email' => $email]);
+        $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($user) {
             $token   = bin2hex(random_bytes(32));
             $hash    = hash('sha256', $token);
             $expires = date('Y-m-d H:i:s', time() + (defined('TOKEN_EXPIRY') ? TOKEN_EXPIRY : 3600));
 
-            $del = $this->conn->prepare("DELETE FROM password_resets WHERE user_id = ?");
-            $del->bind_param("i", $user['id']);
-            $del->execute();
-            $del->close();
+            $del = $this->pdo->prepare("DELETE FROM password_resets WHERE user_id = :user_id");
+            $del->execute([':user_id' => $user['id']]);
 
-            $ins = $this->conn->prepare("INSERT INTO password_resets (user_id, token_hash, expires_at) VALUES (?, ?, ?)");
-            $ins->bind_param("iss", $user['id'], $hash, $expires);
-            $ins->execute();
-            $ins->close();
+            $ins = $this->pdo->prepare("INSERT INTO password_resets (user_id, token_hash, expires_at) VALUES (:user_id, :token_hash, :expires_at)");
+            $ins->execute([
+                ':user_id' => $user['id'],
+                ':token_hash' => $hash,
+                ':expires_at' => $expires,
+            ]);
 
             if (file_exists(__DIR__ . '/EmailService.php')) {
-            require_once __DIR__ . '/EmailService.php';
-            if (class_exists('EmailService')) {
-                /** @var \EmailService $emailService */
-                $emailService = new \EmailService();
-                $emailService->sendPasswordResetEmail($email, $user['username'], $token);
+                require_once __DIR__ . '/EmailService.php';
+                if (class_exists('EmailService')) {
+                    /** @var \EmailService $emailService */
+                    $emailService = new \EmailService();
+                    $emailService->sendPasswordResetEmail($email, $user['username'], $token);
+                }
             }
-        }
         } else {
             // Timing mitigation: perform equivalent dummy operations
             $dummy_token = bin2hex(random_bytes(32));
@@ -203,35 +210,36 @@ class Auth {
         $hash = hash('sha256', $token);
         $now  = date('Y-m-d H:i:s');
 
-        $stmt = $this->conn->prepare("SELECT user_id FROM password_resets WHERE token_hash = ? AND expires_at > ? AND used = 0");
-        $stmt->bind_param("ss", $hash, $now);
-        $stmt->execute();
-        $row = $stmt->get_result()->fetch_assoc();
-        $stmt->close();
+        $stmt = $this->pdo->prepare("SELECT user_id FROM password_resets WHERE token_hash = :token_hash AND expires_at > :now AND used = 0");
+        $stmt->execute([
+            ':token_hash' => $hash,
+            ':now' => $now,
+        ]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if (!$row) {
             return ['success' => false, 'message' => 'Invalid or expired reset link.'];
         }
 
         $new_hash = password_hash($new_password, PASSWORD_DEFAULT);
-        $upd = $this->conn->prepare("UPDATE users SET password = ? WHERE id = ?");
-        $upd->bind_param("si", $new_hash, $row['user_id']);
-        $upd->execute();
-        $upd->close();
+        $upd = $this->pdo->prepare("UPDATE users SET password = :password WHERE id = :id");
+        $upd->execute([
+            ':password' => $new_hash,
+            ':id' => $row['user_id'],
+        ]);
 
-        $mark = $this->conn->prepare("UPDATE password_resets SET used = 1 WHERE token_hash = ?");
-        $mark->bind_param("s", $hash);
-        $mark->execute();
-        $mark->close();
+        $mark = $this->pdo->prepare("UPDATE password_resets SET used = 1 WHERE token_hash = :token_hash");
+        $mark->execute([':token_hash' => $hash]);
 
         return ['success' => true, 'message' => 'Password reset successfully! Redirecting to login...'];
     }
 }
-global $conn;
-if (!isset($conn) || !($conn instanceof mysqli)) {
+
+global $pdo;
+if (!isset($pdo) || !($pdo instanceof PDO)) {
     require_once __DIR__ . '/config.php';
 }
 
 if (!isset($auth) || !($auth instanceof Auth)) {
-    $auth = new Auth($conn);
+    $auth = new Auth($pdo);
 }
