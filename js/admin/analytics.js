@@ -298,13 +298,11 @@ async function loadAiForecast(forceRefresh = false) {
 
         const result = await response.json();
         if (!result.success || !result.prediction || !result.prediction.forecasts) {
-            tableBody.innerHTML = `
-                <tr>
-                    <td colspan="5" class="table-empty-row text-danger font-weight-bold">
-                        ${result.message || result.error || 'Unable to generate forecast for the current cycle.'}
-                    </td>
-                </tr>
-            `;
+            console.error('AI Predictor response:', result);
+            const detailMsg = result.message || result.details?.error?.message || result.error || 'Unable to generate forecast for the current cycle.';
+            tableBody.innerHTML = '<tr><td colspan="5" class="table-empty-row text-danger font-weight-bold"></td></tr>';
+            const errCell = tableBody.querySelector('td');
+            if (errCell) errCell.textContent = detailMsg;
             if (summaryBanner) summaryBanner.style.display = 'none';
             return;
         }

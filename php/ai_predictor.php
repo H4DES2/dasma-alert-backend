@@ -96,46 +96,69 @@ if (!empty($target_brgy)) {
 
 $whereSql = implode(" AND ", $whereClauses);
 // ---------------------------------------------------------
-// 3. AUTO-DETECT ACTIVE GEMINI MODEL FOR YOUR API KEY
+// 3. BUILD PRIORITIZED LIST OF CANDIDATE GEMINI MODELS
 // ---------------------------------------------------------
-$targetModel = getenv('GEMINI_MODEL') ?: ($_ENV['GEMINI_MODEL'] ?? '');
+$envModel = trim((string)(getenv('GEMINI_MODEL') ?: ($_ENV['GEMINI_MODEL'] ?? '')));
+$candidateModels = [];
+if ($envModel !== '') {
+    $candidateModels[] = $envModel;
+}
 
-if (empty($targetModel)) {
-    $modelsListUrl = "https://generativelanguage.googleapis.com/v1beta/models?key=" . urlencode($geminiApiKey);
-    $chModels = curl_init($modelsListUrl);
-    curl_setopt($chModels, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($chModels, CURLOPT_SSL_VERIFYPEER, false);
-    $modelsRes = curl_exec($chModels);
-    unset($chModels);
+$preferredModels = [
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash',
+    'gemini-2.0-flash-lite',
+];
 
-    $modelsData = json_decode($modelsRes, true);
-    if (!empty($modelsData['models'])) {
-        // Find first Flash or available model supporting generateContent
-        foreach ($modelsData['models'] as $m) {
-            $name = str_replace('models/', '', $m['name']);
-            $methods = $m['supportedGenerationMethods'] ?? [];
-            if (in_array('generateContent', $methods, true) && stripos($name, 'flash') !== false) {
-                $targetModel = $name;
-                break;
-            }
+$modelsListUrl = "https://generativelanguage.googleapis.com/v1beta/models?key=" . urlencode($geminiApiKey);
+$chModels = curl_init($modelsListUrl);
+curl_setopt($chModels, CURLOPT_RETURNTRANSFER, true);
+curl_setopt($chModels, CURLOPT_TIMEOUT, 5);
+curl_setopt($chModels, CURLOPT_SSL_VERIFYPEER, false);
+$modelsRes = curl_exec($chModels);
+unset($chModels);
+
+$modelsData = json_decode((string)$modelsRes, true);
+$availableTextModels = [];
+if (!empty($modelsData['models']) && is_array($modelsData['models'])) {
+    foreach ($modelsData['models'] as $m) {
+        $name = str_replace('models/', '', (string)($m['name'] ?? ''));
+        $methods = $m['supportedGenerationMethods'] ?? [];
+        if (!in_array('generateContent', $methods, true)) continue;
+        if (stripos($name, 'gemini') === false) continue;
+        // Skip specialized non-JSON/non-text models
+        if (preg_match('/(image|tts|audio|live|embedding|aqa|vision|robotics|computer-use)/i', $name)) continue;
+        $availableTextModels[] = $name;
+    }
+}
+
+if (!empty($availableTextModels)) {
+    foreach ($preferredModels as $pm) {
+        if (in_array($pm, $availableTextModels, true) && !in_array($pm, $candidateModels, true)) {
+            $candidateModels[] = $pm;
         }
-        // Fallback to any model that supports generateContent
-        if (empty($targetModel)) {
-            foreach ($modelsData['models'] as $m) {
-                $name = str_replace('models/', '', $m['name']);
-                $methods = $m['supportedGenerationMethods'] ?? [];
-                if (in_array('generateContent', $methods, true)) {
-                    $targetModel = $name;
-                    break;
-                }
-            }
+    }
+    foreach ($availableTextModels as $am) {
+        if (stripos($am, 'flash') !== false && !in_array($am, $candidateModels, true)) {
+            $candidateModels[] = $am;
+        }
+    }
+    foreach ($availableTextModels as $am) {
+        if (!in_array($am, $candidateModels, true)) {
+            $candidateModels[] = $am;
+        }
+    }
+} else {
+    foreach ($preferredModels as $pm) {
+        if (!in_array($pm, $candidateModels, true)) {
+            $candidateModels[] = $pm;
         }
     }
 }
 
-if (empty($targetModel)) {
-    $targetModel = 'gemini-2.0-flash';
-}
+$candidateModels = array_slice($candidateModels, 0, 5);
+$targetModel = $candidateModels[0] ?? 'gemini-2.5-flash';
 $query = "
     SELECT 
         TRIM(barangay) AS barangay,
@@ -222,28 +245,43 @@ $promptPayload = [
     ]
 ];
 
-$apiUrl = "https://generativelanguage.googleapis.com/v1beta/models/" . urlencode($targetModel) . ":generateContent?key=" . urlencode($geminiApiKey);
+$apiResponse = '';
+$httpStatus  = 0;
+$curlErr     = '';
 
-$ch = curl_init($apiUrl);
-curl_setopt($ch, CURLOPT_POST, true);
-curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json; charset=UTF-8']);
-curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($promptPayload));
-curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+foreach ($candidateModels as $modelCandidate) {
+    $targetModel = $modelCandidate;
+    $apiUrl = "https://generativelanguage.googleapis.com/v1beta/models/" . urlencode($targetModel) . ":generateContent?key=" . urlencode($geminiApiKey);
 
-$apiResponse = curl_exec($ch);
-$httpStatus  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-$curlErr     = curl_error($ch);
-unset($ch);
+    $ch = curl_init($apiUrl);
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json; charset=UTF-8']);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($promptPayload));
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+
+    $apiResponse = (string)curl_exec($ch);
+    $httpStatus  = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $curlErr     = curl_error($ch);
+    unset($ch);
+
+    if ($httpStatus === 200 && empty($curlErr)) {
+        break;
+    }
+}
 
 if ($httpStatus !== 200 || !empty($curlErr)) {
+    $decodedErr = json_decode($apiResponse, true);
+    $apiErrMsg  = $decodedErr['error']['message'] ?? $curlErr ?: "HTTP {$httpStatus}";
     echo json_encode([
         'success'    => false,
         'http_code'  => $httpStatus,
         'model_used' => $targetModel,
         'error'      => 'Gemini API call failed',
+        'message'    => "Gemini API call failed ({$targetModel} / HTTP {$httpStatus}): {$apiErrMsg}",
         'curl_err'   => $curlErr,
-        'details'    => json_decode($apiResponse, true) ?: $apiResponse
+        'details'    => $decodedErr ?: $apiResponse
     ]);
     exit();
 }
