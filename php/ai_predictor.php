@@ -12,11 +12,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 require_once __DIR__ . '/config.php';
 
 // ---------------------------------------------------------
-// 1. RESOLVE GEMINI_API_KEY FIRST
+// 1. RESOLVE API KEY (OPENROUTER OR GEMINI)
 // ---------------------------------------------------------
-$geminiApiKey = getenv('GEMINI_API_KEY') ?: ($_ENV['GEMINI_API_KEY'] ?? '');
+$openRouterKey = trim((string)(getenv('OPENROUTER_API_KEY') ?: ($_ENV['OPENROUTER_API_KEY'] ?? '')));
+$geminiApiKey  = trim((string)(getenv('GEMINI_API_KEY') ?: ($_ENV['GEMINI_API_KEY'] ?? '')));
 
-if (empty($geminiApiKey)) {
+if ($openRouterKey === '' && $geminiApiKey === '') {
     $envPath = __DIR__ . '/.env';
     if (file_exists($envPath)) {
         $lines = file($envPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
@@ -25,19 +26,28 @@ if (empty($geminiApiKey)) {
             if (empty($line) || str_starts_with($line, '#')) continue;
             if (str_contains($line, '=')) {
                 [$k, $v] = explode('=', $line, 2);
-                if (trim($k) === 'GEMINI_API_KEY') {
-                    $geminiApiKey = trim($v, " \t\n\r\0\x0B\"'");
-                    break;
-                }
+                $k = trim($k);
+                $v = trim($v, " \t\n\r\0\x0B\"'");
+                if ($k === 'OPENROUTER_API_KEY' && $v !== '') $openRouterKey = $v;
+                if ($k === 'GEMINI_API_KEY' && $v !== '') $geminiApiKey = $v;
             }
         }
     }
 }
 
-if (empty($geminiApiKey)) {
+// Auto-detect OpenRouter key even if stored under GEMINI_API_KEY (sk-or-...)
+$useOpenRouter = false;
+if ($openRouterKey !== '') {
+    $useOpenRouter = true;
+} elseif ($geminiApiKey !== '' && str_starts_with($geminiApiKey, 'sk-or-')) {
+    $useOpenRouter = true;
+    $openRouterKey = $geminiApiKey;
+}
+
+if (!$useOpenRouter && $geminiApiKey === '') {
     echo json_encode([
         'success' => false,
-        'message' => 'GEMINI_API_KEY is not defined in server environment or .env'
+        'message' => 'OPENROUTER_API_KEY or GEMINI_API_KEY is not defined in server environment or .env'
     ]);
     exit();
 }
@@ -96,80 +106,98 @@ if (!empty($target_brgy)) {
 
 $whereSql = implode(" AND ", $whereClauses);
 // ---------------------------------------------------------
-// 3. BUILD PRIORITIZED LIST OF CANDIDATE GEMINI MODELS
+// 3. BUILD PRIORITIZED LIST OF CANDIDATE MODELS
 // ---------------------------------------------------------
-$envModel = trim((string)(getenv('GEMINI_MODEL') ?: ($_ENV['GEMINI_MODEL'] ?? '')));
+$envModel = trim((string)(getenv('OPENROUTER_MODEL') ?: ($_ENV['OPENROUTER_MODEL'] ?? getenv('GEMINI_MODEL') ?: ($_ENV['GEMINI_MODEL'] ?? ''))));
 $candidateModels = [];
-if ($envModel !== '') {
-    $candidateModels[] = $envModel;
-}
-
-$preferredModels = [
-    'gemini-3.5-flash-lite',
-    'gemini-3.5-flash',
-    'gemini-2.5-flash',
-    'gemini-flash-latest',
-    'gemini-2.5-pro',
-    'gemma-3-27b-it',
-    'gemma-3-12b-it',
-];
-
-$modelsListUrl = "https://generativelanguage.googleapis.com/v1beta/models?key=" . urlencode($geminiApiKey);
-$chModels = curl_init($modelsListUrl);
-curl_setopt($chModels, CURLOPT_RETURNTRANSFER, true);
-curl_setopt($chModels, CURLOPT_TIMEOUT, 5);
-curl_setopt($chModels, CURLOPT_SSL_VERIFYPEER, false);
-$modelsRes = curl_exec($chModels);
-unset($chModels);
-
-$modelsData = json_decode((string)$modelsRes, true);
 $availableTextModels = [];
-if (!empty($modelsData['models']) && is_array($modelsData['models'])) {
-    foreach ($modelsData['models'] as $m) {
-        $name = str_replace('models/', '', (string)($m['name'] ?? ''));
-        $methods = $m['supportedGenerationMethods'] ?? [];
-        if (!in_array('generateContent', $methods, true)) continue;
-        // Skip specialized non-text models
-        if (preg_match('/(image|tts|audio|live|embedding|aqa|vision|robotics|computer-use|veo|imagen)/i', $name)) continue;
-        $availableTextModels[] = $name;
-    }
-    // Sort newest Gemini versions first, then Gemma
-    usort($availableTextModels, function (string $a, string $b): int {
-        $aIsGem = stripos($a, 'gemini') !== false ? 1 : 0;
-        $bIsGem = stripos($b, 'gemini') !== false ? 1 : 0;
-        if ($aIsGem !== $bIsGem) return $bIsGem <=> $aIsGem;
-        preg_match('/(\d+(?:\.\d+)?)/', $a, $ma);
-        preg_match('/(\d+(?:\.\d+)?)/', $b, $mb);
-        $va = isset($ma[1]) ? (float)$ma[1] : 0.0;
-        $vb = isset($mb[1]) ? (float)$mb[1] : 0.0;
-        if ($va !== $vb) return $vb <=> $va;
-        $aFlash = stripos($a, 'flash') !== false ? 1 : 0;
-        $bFlash = stripos($b, 'flash') !== false ? 1 : 0;
-        return $bFlash <=> $aFlash;
-    });
-}
 
-if (!empty($availableTextModels)) {
-    foreach ($preferredModels as $pm) {
-        if (in_array($pm, $availableTextModels, true) && !in_array($pm, $candidateModels, true)) {
-            $candidateModels[] = $pm;
+if ($useOpenRouter) {
+    if ($envModel !== '' && str_contains($envModel, '/')) {
+        $candidateModels[] = $envModel;
+    }
+    $orPreferred = [
+        'google/gemini-2.5-flash',
+        'google/gemini-2.5-flash-lite',
+        'google/gemini-2.0-flash-001',
+        'google/gemini-2.0-flash-exp:free',
+        'openrouter/free',
+    ];
+    foreach ($orPreferred as $m) {
+        if (!in_array($m, $candidateModels, true)) {
+            $candidateModels[] = $m;
         }
     }
-    foreach ($availableTextModels as $am) {
-        if (!in_array($am, $candidateModels, true)) {
-            $candidateModels[] = $am;
-        }
-    }
+    $targetModel = $candidateModels[0];
 } else {
-    foreach ($preferredModels as $pm) {
-        if (!in_array($pm, $candidateModels, true)) {
-            $candidateModels[] = $pm;
+    if ($envModel !== '') {
+        $candidateModels[] = $envModel;
+    }
+
+    $preferredModels = [
+        'gemini-3.5-flash-lite',
+        'gemini-3.5-flash',
+        'gemini-2.5-flash',
+        'gemini-flash-latest',
+        'gemini-2.5-pro',
+        'gemma-3-27b-it',
+        'gemma-3-12b-it',
+    ];
+
+    $modelsListUrl = "https://generativelanguage.googleapis.com/v1beta/models?key=" . urlencode($geminiApiKey);
+    $chModels = curl_init($modelsListUrl);
+    curl_setopt($chModels, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($chModels, CURLOPT_TIMEOUT, 5);
+    curl_setopt($chModels, CURLOPT_SSL_VERIFYPEER, false);
+    $modelsRes = curl_exec($chModels);
+    unset($chModels);
+
+    $modelsData = json_decode((string)$modelsRes, true);
+    if (!empty($modelsData['models']) && is_array($modelsData['models'])) {
+        foreach ($modelsData['models'] as $m) {
+            $name = str_replace('models/', '', (string)($m['name'] ?? ''));
+            $methods = $m['supportedGenerationMethods'] ?? [];
+            if (!in_array('generateContent', $methods, true)) continue;
+            if (preg_match('/(image|tts|audio|live|embedding|aqa|vision|robotics|computer-use|veo|imagen)/i', $name)) continue;
+            $availableTextModels[] = $name;
+        }
+        usort($availableTextModels, function (string $a, string $b): int {
+            $aIsGem = stripos($a, 'gemini') !== false ? 1 : 0;
+            $bIsGem = stripos($b, 'gemini') !== false ? 1 : 0;
+            if ($aIsGem !== $bIsGem) return $bIsGem <=> $aIsGem;
+            preg_match('/(\d+(?:\.\d+)?)/', $a, $ma);
+            preg_match('/(\d+(?:\.\d+)?)/', $b, $mb);
+            $va = isset($ma[1]) ? (float)$ma[1] : 0.0;
+            $vb = isset($mb[1]) ? (float)$mb[1] : 0.0;
+            if ($va !== $vb) return $vb <=> $va;
+            $aFlash = stripos($a, 'flash') !== false ? 1 : 0;
+            $bFlash = stripos($b, 'flash') !== false ? 1 : 0;
+            return $bFlash <=> $aFlash;
+        });
+    }
+
+    if (!empty($availableTextModels)) {
+        foreach ($preferredModels as $pm) {
+            if (in_array($pm, $availableTextModels, true) && !in_array($pm, $candidateModels, true)) {
+                $candidateModels[] = $pm;
+            }
+        }
+        foreach ($availableTextModels as $am) {
+            if (!in_array($am, $candidateModels, true)) {
+                $candidateModels[] = $am;
+            }
+        }
+    } else {
+        foreach ($preferredModels as $pm) {
+            if (!in_array($pm, $candidateModels, true)) {
+                $candidateModels[] = $pm;
+            }
         }
     }
-}
 
-$candidateModels = array_slice($candidateModels, 0, 8);
-$targetModel = $candidateModels[0] ?? 'gemini-3.5-flash-lite';
+    $candidateModels = array_slice($candidateModels, 0, 8);
+    $targetModel = $candidateModels[0] ?? 'gemini-3.5-flash-lite';
+}
 $query = "
     SELECT 
         TRIM(barangay) AS barangay,
@@ -256,52 +284,119 @@ $promptPayload = [
     ]
 ];
 
-$apiResponse   = '';
-$httpStatus    = 0;
-$curlErr       = '';
-$attemptErrors = [];
+$apiResponse      = '';
+$httpStatus       = 0;
+$curlErr          = '';
+$attemptErrors    = [];
+$parsedPrediction = null;
 
-foreach ($candidateModels as $modelCandidate) {
-    $targetModel = $modelCandidate;
-    $apiUrl = "https://generativelanguage.googleapis.com/v1beta/models/" . urlencode($targetModel) . ":generateContent?key=" . urlencode($geminiApiKey);
+if ($useOpenRouter) {
+    $referer = defined('BASE_URL') ? BASE_URL : 'https://dasma-alert-backend.onrender.com';
+    $userPrompt = "Target Prediction Month: {$monthLabel} (Month {$target_month})\n\nHistorical Incident Clusters:\n" . json_encode($dataset);
 
-    // Gemma models do not support responseMimeType: application/json
-    $reqPayload = $promptPayload;
-    if (stripos($targetModel, 'gemma') !== false) {
-        unset($reqPayload['generationConfig']['responseMimeType']);
+    foreach ($candidateModels as $modelCandidate) {
+        $targetModel = $modelCandidate;
+        $orPayload = [
+            'model' => $targetModel,
+            'temperature' => 0.2,
+            'messages' => [
+                ['role' => 'system', 'content' => $systemInstruction],
+                ['role' => 'user', 'content' => $userPrompt],
+            ],
+        ];
+
+        $ch = curl_init('https://openrouter.ai/api/v1/chat/completions');
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_HTTPHEADER, [
+            'Content-Type: application/json; charset=UTF-8',
+            'Authorization: Bearer ' . $openRouterKey,
+            'HTTP-Referer: ' . $referer,
+            'X-Title: Dasma Alert AI Predictor',
+        ]);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($orPayload));
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+
+        $apiResponse = (string)curl_exec($ch);
+        $httpStatus  = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlErr     = curl_error($ch);
+        unset($ch);
+
+        if ($httpStatus === 200 && empty($curlErr)) {
+            $decodedResult = json_decode($apiResponse, true);
+            $rawText = $decodedResult['choices'][0]['message']['content'] ?? '';
+            if (is_array($rawText)) {
+                $rawText = implode('', array_map(fn($p) => is_string($p) ? $p : ($p['text'] ?? ''), $rawText));
+            }
+            $cleanJson = preg_replace('/^```(?:json)?\s*|\s*```$/i', '', trim((string)$rawText));
+            $candidate = json_decode($cleanJson, true);
+            if (!is_array($candidate) && preg_match('/\{[\s\S]*\}/', $cleanJson, $m)) {
+                $candidate = json_decode($m[0], true);
+            }
+            if (is_array($candidate) && isset($candidate['forecasts'])) {
+                $parsedPrediction = $candidate;
+                $targetModel = $decodedResult['model'] ?? $targetModel;
+                break;
+            }
+            $attemptErrors[] = "{$targetModel} (HTTP 200): Invalid JSON payload";
+            $httpStatus = 502;
+            continue;
+        }
+
+        $dec = json_decode($apiResponse, true);
+        $errMsg = $dec['error']['message'] ?? ($curlErr ?: "HTTP {$httpStatus}");
+        $attemptErrors[] = "{$targetModel} (HTTP {$httpStatus}): {$errMsg}";
     }
+} else {
+    foreach ($candidateModels as $modelCandidate) {
+        $targetModel = $modelCandidate;
+        $apiUrl = "https://generativelanguage.googleapis.com/v1beta/models/" . urlencode($targetModel) . ":generateContent?key=" . urlencode($geminiApiKey);
 
-    $ch = curl_init($apiUrl);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json; charset=UTF-8']);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($reqPayload));
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 12);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+        // Gemma models do not support responseMimeType: application/json
+        $reqPayload = $promptPayload;
+        if (stripos($targetModel, 'gemma') !== false) {
+            unset($reqPayload['generationConfig']['responseMimeType']);
+        }
 
-    $apiResponse = (string)curl_exec($ch);
-    $httpStatus  = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $curlErr     = curl_error($ch);
-    unset($ch);
+        $ch = curl_init($apiUrl);
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json; charset=UTF-8']);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($reqPayload));
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 12);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
 
-    if ($httpStatus === 200 && empty($curlErr)) {
-        break;
+        $apiResponse = (string)curl_exec($ch);
+        $httpStatus  = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlErr     = curl_error($ch);
+        unset($ch);
+
+        if ($httpStatus === 200 && empty($curlErr)) {
+            $decodedResult = json_decode($apiResponse, true);
+            $rawText = $decodedResult['candidates'][0]['content']['parts'][0]['text'] ?? '{}';
+            $cleanJson = preg_replace('/^```(?:json)?\s*|\s*```$/i', '', trim($rawText));
+            $parsedPrediction = json_decode($cleanJson, true);
+            break;
+        }
+
+        $dec = json_decode($apiResponse, true);
+        $errMsg = $dec['error']['message'] ?? ($curlErr ?: "HTTP {$httpStatus}");
+        $attemptErrors[] = "{$targetModel} (HTTP {$httpStatus}): {$errMsg}";
     }
-
-    $dec = json_decode($apiResponse, true);
-    $errMsg = $dec['error']['message'] ?? ($curlErr ?: "HTTP {$httpStatus}");
-    $attemptErrors[] = "{$targetModel} (HTTP {$httpStatus}): {$errMsg}";
 }
 
-if ($httpStatus !== 200 || !empty($curlErr)) {
+if ($httpStatus !== 200 || !empty($curlErr) || !is_array($parsedPrediction)) {
     $decodedErr = json_decode($apiResponse, true);
     $summaryErr = !empty($attemptErrors) ? implode(' | ', array_slice($attemptErrors, 0, 3)) : ($curlErr ?: "HTTP {$httpStatus}");
+    $providerLabel = $useOpenRouter ? 'OpenRouter' : 'Gemini';
     echo json_encode([
         'success'          => false,
+        'provider'         => $providerLabel,
         'http_code'        => $httpStatus,
         'model_used'       => $targetModel,
-        'error'            => 'Gemini API call failed',
-        'message'          => "Gemini API failed — {$summaryErr}",
+        'error'            => "{$providerLabel} API call failed",
+        'message'          => "{$providerLabel} API failed — {$summaryErr}",
         'attempts'         => $attemptErrors,
         'available_models' => array_slice($availableTextModels, 0, 10),
         'curl_err'         => $curlErr,
@@ -310,13 +405,9 @@ if ($httpStatus !== 200 || !empty($curlErr)) {
     exit();
 }
 
-$decodedResult = json_decode($apiResponse, true);
-$rawText = $decodedResult['candidates'][0]['content']['parts'][0]['text'] ?? '{}';
-$cleanJson = preg_replace('/^```(?:json)?\s*|\s*```$/i', '', trim($rawText));
-$parsedPrediction = json_decode($cleanJson, true);
-
 echo json_encode([
     'success'    => true,
+    'provider'   => $useOpenRouter ? 'OpenRouter' : 'Gemini',
     'model_used' => $targetModel,
     'month'      => $monthLabel,
     'prediction' => $parsedPrediction
