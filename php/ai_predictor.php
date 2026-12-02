@@ -107,8 +107,11 @@ if ($envModel !== '') {
 $preferredModels = [
     'gemini-3.5-flash-lite',
     'gemini-3.5-flash',
-    'gemini-3-flash-preview',
-    'gemini-3.0-flash',
+    'gemini-2.5-flash',
+    'gemini-flash-latest',
+    'gemini-2.5-pro',
+    'gemma-3-27b-it',
+    'gemma-3-12b-it',
 ];
 
 $modelsListUrl = "https://generativelanguage.googleapis.com/v1beta/models?key=" . urlencode($geminiApiKey);
@@ -126,16 +129,17 @@ if (!empty($modelsData['models']) && is_array($modelsData['models'])) {
         $name = str_replace('models/', '', (string)($m['name'] ?? ''));
         $methods = $m['supportedGenerationMethods'] ?? [];
         if (!in_array('generateContent', $methods, true)) continue;
-        if (stripos($name, 'gemini') === false) continue;
-        // Skip retired 1.x / 2.x models and specialized non-text models
-        if (preg_match('/^gemini-(1\.|2\.)/i', $name)) continue;
-        if (preg_match('/(image|tts|audio|live|embedding|aqa|vision|robotics|computer-use)/i', $name)) continue;
+        // Skip specialized non-text models
+        if (preg_match('/(image|tts|audio|live|embedding|aqa|vision|robotics|computer-use|veo|imagen)/i', $name)) continue;
         $availableTextModels[] = $name;
     }
-    // Sort newest Gemini versions first (e.g. 3.5 > 3.0)
+    // Sort newest Gemini versions first, then Gemma
     usort($availableTextModels, function (string $a, string $b): int {
-        preg_match('/gemini-(\d+(?:\.\d+)?)/i', $a, $ma);
-        preg_match('/gemini-(\d+(?:\.\d+)?)/i', $b, $mb);
+        $aIsGem = stripos($a, 'gemini') !== false ? 1 : 0;
+        $bIsGem = stripos($b, 'gemini') !== false ? 1 : 0;
+        if ($aIsGem !== $bIsGem) return $bIsGem <=> $aIsGem;
+        preg_match('/(\d+(?:\.\d+)?)/', $a, $ma);
+        preg_match('/(\d+(?:\.\d+)?)/', $b, $mb);
         $va = isset($ma[1]) ? (float)$ma[1] : 0.0;
         $vb = isset($mb[1]) ? (float)$mb[1] : 0.0;
         if ($va !== $vb) return $vb <=> $va;
@@ -164,7 +168,7 @@ if (!empty($availableTextModels)) {
     }
 }
 
-$candidateModels = array_slice($candidateModels, 0, 5);
+$candidateModels = array_slice($candidateModels, 0, 8);
 $targetModel = $candidateModels[0] ?? 'gemini-3.5-flash-lite';
 $query = "
     SELECT 
@@ -261,12 +265,18 @@ foreach ($candidateModels as $modelCandidate) {
     $targetModel = $modelCandidate;
     $apiUrl = "https://generativelanguage.googleapis.com/v1beta/models/" . urlencode($targetModel) . ":generateContent?key=" . urlencode($geminiApiKey);
 
+    // Gemma models do not support responseMimeType: application/json
+    $reqPayload = $promptPayload;
+    if (stripos($targetModel, 'gemma') !== false) {
+        unset($reqPayload['generationConfig']['responseMimeType']);
+    }
+
     $ch = curl_init($apiUrl);
     curl_setopt($ch, CURLOPT_POST, true);
     curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json; charset=UTF-8']);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($promptPayload));
+    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($reqPayload));
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 12);
     curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
 
     $apiResponse = (string)curl_exec($ch);
