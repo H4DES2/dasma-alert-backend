@@ -3,13 +3,13 @@ session_start();
 require_once '../php/config.php';
 require_once '../php/auth.php';
 
-if (!isset($auth) || !($auth instanceof Auth)) { $auth = new Auth($conn); }
+if (!isset($auth) || !($auth instanceof Auth)) { $auth = new Auth($pdo); }
 if (!$auth->isSuperAdmin()) { header("Location: ../php/login.php"); exit(); }
 
 $user_id = $_SESSION['user_id'];
 
 // Fetch theme, font_size, and user profile data
-$stmt = $conn->prepare("
+$stmt = $pdo->prepare("
     SELECT 
         u.first_name, u.last_name, u.username, u.email, u.department, u.barangay,
         p.profile_photo, p.phone_number, p.radio_callsign, p.position,
@@ -18,10 +18,8 @@ $stmt = $conn->prepare("
     LEFT JOIN user_profiles p ON u.id = p.user_id 
     WHERE u.id = ?
 ");
-$stmt->bind_param("i", $user_id);
-$stmt->execute();
-$user = $stmt->get_result()->fetch_assoc();
-$stmt->close();
+$stmt->execute([$user_id]);
+$user = $stmt->fetch() ?: [];
 
 // Dynamic Theme & Typography Injection
 $themeClass = ($user['theme'] ?? 'light') === 'dark' ? 'global-dark-mode' : '';
@@ -53,7 +51,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_FILES['profile_photo'])) {
 
     $finfo = finfo_open(FILEINFO_MIME_TYPE);
     $mime  = finfo_file($finfo, $tmp_path);
-    finfo_close($finfo);
+    unset($finfo);
 
     $allowed_mimes = ['image/jpeg', 'image/pjpeg', 'image/png', 'image/webp', 'image/gif'];
     $ext = strtolower(pathinfo($orig_name, PATHINFO_EXTENSION));
@@ -88,29 +86,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_FILES['profile_photo'])) {
 
     $response  = curl_exec($ch);
     $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    unset($ch);
 
     $json_res = json_decode($response, true);
     if ($http_code === 200 && !empty($json_res['secure_url'])) {
         $secure_url = $json_res['secure_url'];
 
-        $check = $conn->prepare("SELECT user_id FROM user_profiles WHERE user_id = ?");
-        $check->bind_param("i", $user_id);
-        $check->execute();
-        $has_profile = $check->get_result()->num_rows > 0;
-        $check->close();
-
-        if ($has_profile) {
-            $up = $conn->prepare("UPDATE user_profiles SET profile_photo = ? WHERE user_id = ?");
-            $up->bind_param("si", $secure_url, $user_id);
-            $up->execute();
-            $up->close();
-        } else {
-            $ins = $conn->prepare("INSERT INTO user_profiles (user_id, profile_photo) VALUES (?, ?)");
-            $ins->bind_param("is", $user_id, $secure_url);
-            $ins->execute();
-            $ins->close();
-        }
+        $up = $pdo->prepare("INSERT INTO user_profiles (user_id, profile_photo) VALUES (?, ?)
+                             ON CONFLICT (user_id) DO UPDATE SET profile_photo = EXCLUDED.profile_photo");
+        $up->execute([$user_id, $secure_url]);
 
         $_SESSION['profile_photo'] = $secure_url;
         echo json_encode(['success' => true, 'photo_url' => $secure_url]);

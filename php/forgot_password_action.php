@@ -13,16 +13,13 @@ if ($action === 'request_reset_otp') {
         die("Please provide your username or email.");
     }
 
-    /** @var \mysqli $conn */
-    $stmt = $conn->prepare("SELECT id, username, email FROM users WHERE (username = ? OR email = ?) LIMIT 1");
-    if (!$stmt) {
-        die("Database error: " . $conn->error);
+    try {
+        $stmt = $pdo->prepare("SELECT id, username, email FROM users WHERE lower(username) = lower(?) OR lower(email) = lower(?) LIMIT 1");
+        $stmt->execute([$identity, $identity]);
+        $user = $stmt->fetch() ?: null;
+    } catch (Throwable $e) {
+        die("Database error: " . $e->getMessage());
     }
-    $stmt->bind_param("ss", $identity, $identity);
-    $stmt->execute();
-    $res  = $stmt->get_result();
-    $user = ($res && $res->num_rows > 0) ? $res->fetch_assoc() : null;
-    $stmt->close();
 
     if ($user) {
         $otp = (string)random_int(100000, 999999);
@@ -83,19 +80,12 @@ if ($action === 'verify_reset_password') {
 
     $hashedPassword = password_hash($newPassword, PASSWORD_DEFAULT);
 
-    /** @var \mysqli $conn */
-    $stmt = $conn->prepare("UPDATE users SET password = ? WHERE id = ?");
-    if (!$stmt) {
-        die("db_error");
-    }
-    $stmt->bind_param("si", $hashedPassword, $reset['user_id']);
-
-    if ($stmt->execute()) {
-        $stmt->close();
+    try {
+        $stmt = $pdo->prepare("UPDATE users SET password = ? WHERE id = ?");
+        $stmt->execute([$hashedPassword, (int)$reset['user_id']]);
         unset($_SESSION['reset_session']);
         echo "password_updated";
-    } else {
-        $stmt->close();
+    } catch (Throwable $e) {
         echo "db_error";
     }
     exit();

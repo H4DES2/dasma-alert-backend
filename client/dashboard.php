@@ -13,32 +13,55 @@ if (!isset($auth) || !($auth instanceof Auth)) {
 // 🚀 LOGOUT LISTENER
 if (isset($_POST['logout']) || isset($_GET['logout'])) {
     $auth->logout();
-    session_destroy();
     header('Location: ../php/login.php');
     exit();
 }
 
-if (!$auth->isAdmin()) {
+$role = $_SESSION['role'] ?? '';
+if (!$auth->isAdmin() && !$auth->isSuperAdmin() && $role !== 'barangay_admin') {
     header("Location: ../php/login.php");
     exit();
 }
-$pdo->exec("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS dismissed_broadcast_id INT DEFAULT 0");
+
+$user_id = (int)($_SESSION['user_id'] ?? 0);
+$stmt = $pdo->prepare("SELECT barangay FROM users WHERE id = ?");
+$stmt->execute([$user_id]);
+$u_data = $stmt->fetch() ?: [];
+
+$raw_assigned_brgy = trim($u_data['barangay'] ?? '');
+$locationAliases = [
+    'BUROL MAIN' => 'Burol'
+];
+
+$assigned_brgy = $raw_assigned_brgy;
+if (array_key_exists(strtoupper($raw_assigned_brgy), $locationAliases)) {
+    $assigned_brgy = $locationAliases[strtoupper($raw_assigned_brgy)];
+}
+$alt_brgy = (strcasecmp($assigned_brgy, 'Burol') === 0) ? 'Burol Main' : $assigned_brgy;
+$_SESSION['barangay'] = $assigned_brgy;
 session_write_close();
 
-// 🚀 LIVE KPI API ENDPOINT
+// 🚀 LIVE KPI API ENDPOINT (strictly scoped to authenticated admin's barangay)
 if (isset($_GET['ajax_kpi'])) {
     header('Content-Type: application/json');
-    $brgy      = trim($_GET['ajax_kpi']);
-    $like_brgy = '%' . $brgy . '%';
+    if ($assigned_brgy === '') {
+        echo json_encode([
+            'active' => 0, 'deployed' => 0, 'evac' => 0,
+            'active_details' => [], 'deployed_details' => [], 'evac_details' => []
+        ]);
+        exit();
+    }
 
-    // 1. Active Incidents & Details
-    $s1 = $pdo->prepare("SELECT incident_type, barangay FROM incidents WHERE lower(status) NOT IN ('archived','rejected','spam') AND (lower(barangay) = lower(?) OR barangay ILIKE ?)");
-    $s1->execute([$brgy, $like_brgy]);
+    // 1. Active Incidents & Details (exact barangay match)
+    $s1 = $pdo->prepare("SELECT incident_type, barangay FROM incidents WHERE lower(status) NOT IN ('archived','rejected','spam') AND (lower(trim(barangay)) = lower(?) OR lower(trim(barangay)) = lower(?))");
+    $s1->execute([$assigned_brgy, $alt_brgy]);
     $rows1 = $s1->fetchAll();
     $active_count = count($rows1);
     $active_details = [];
     foreach($rows1 as $row) { 
-        $active_details[] = "<div style='display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border-color);'><span><b>{$row['incident_type']}</b></span> <span style='font-size:0.7rem; color:var(--text-muted);'>{$row['barangay']}</span></div>"; 
+        $safeType = htmlspecialchars($row['incident_type'] ?? '', ENT_QUOTES, 'UTF-8');
+        $safeBrgy = htmlspecialchars($row['barangay'] ?? '', ENT_QUOTES, 'UTF-8');
+        $active_details[] = "<div style='display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border-color);'><span><b>{$safeType}</b></span> <span style='font-size:0.7rem; color:var(--text-muted);'>{$safeBrgy}</span></div>"; 
     }
 
     // 2. Responders In-Zone (Checks current_incident_id)
@@ -47,24 +70,28 @@ if (isset($_GET['ajax_kpi'])) {
         FROM response_teams rt 
         JOIN incidents i ON rt.current_incident_id = i.id 
         WHERE rt.current_incident_id IS NOT NULL AND rt.current_incident_id > 0
-        AND (lower(i.barangay) = lower(?) OR i.barangay ILIKE ?)
+        AND (lower(trim(i.barangay)) = lower(?) OR lower(trim(i.barangay)) = lower(?))
     ");
-    $s2->execute([$brgy, $like_brgy]);
+    $s2->execute([$assigned_brgy, $alt_brgy]);
     $rows2 = $s2->fetchAll();
     $deployed_count = count($rows2);
     $deployed_details = [];
     foreach($rows2 as $row) { 
-        $deployed_details[] = "<div style='display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border-color);'><span><b>{$row['team_name']}</b></span> <span style='font-size:0.7rem; color:var(--color-info); font-weight:bold;'>{$row['incident_type']}</span></div>"; 
+        $safeTeam = htmlspecialchars($row['team_name'] ?? '', ENT_QUOTES, 'UTF-8');
+        $safeType = htmlspecialchars($row['incident_type'] ?? '', ENT_QUOTES, 'UTF-8');
+        $deployed_details[] = "<div style='display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border-color);'><span><b>{$safeTeam}</b></span> <span style='font-size:0.7rem; color:var(--color-info); font-weight:bold;'>{$safeType}</span></div>"; 
     }
 
     // 3. Evacuees & Details
-    $s3 = $pdo->prepare("SELECT name, current_occupants FROM evacuation_centers WHERE current_occupants > 0 AND (lower(barangay) = lower(?) OR barangay ILIKE ?)");
-    $s3->execute([$brgy, $like_brgy]);
+    $s3 = $pdo->prepare("SELECT name, current_occupants FROM evacuation_centers WHERE current_occupants > 0 AND (lower(trim(barangay)) = lower(?) OR lower(trim(barangay)) = lower(?))");
+    $s3->execute([$assigned_brgy, $alt_brgy]);
     $evac_count = 0;
     $evac_details = [];
     foreach($s3->fetchAll() as $row) { 
-        $evac_count += (int)$row['current_occupants']; 
-        $evac_details[] = "<div style='display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border-color);'><span><b>{$row['name']}</b></span> <span style='font-size:0.75rem; color:var(--color-warning); font-weight:bold;'>{$row['current_occupants']} PAX</span></div>"; 
+        $occ = (int)$row['current_occupants'];
+        $evac_count += $occ; 
+        $safeName = htmlspecialchars($row['name'] ?? '', ENT_QUOTES, 'UTF-8');
+        $evac_details[] = "<div style='display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border-color);'><span><b>{$safeName}</b></span> <span style='font-size:0.75rem; color:var(--color-warning); font-weight:bold;'>{$occ} PAX</span></div>"; 
     }
     
     echo json_encode([
@@ -78,31 +105,26 @@ if (isset($_GET['ajax_kpi'])) {
     exit();
 }
 
-$user_id = (int)($_SESSION['user_id'] ?? 0);
-$stmt = $pdo->prepare("SELECT barangay FROM users WHERE id = ?");
-$stmt->execute([$user_id]);
-$u_data = $stmt->fetch();
-
-$raw_assigned_brgy = trim($u_data['barangay'] ?? '');
-$locationAliases = [
-    'BUROL MAIN' => 'Burol'
-];
-
-$assigned_brgy = $raw_assigned_brgy;
-if (array_key_exists(strtoupper($raw_assigned_brgy), $locationAliases)) {
-    $assigned_brgy = $locationAliases[strtoupper($raw_assigned_brgy)];
-}
-$_SESSION['barangay'] = $assigned_brgy;
-session_write_close();
-// BROADCAST LOGIC
-$active_broadcast = $pdo->query("SELECT * FROM broadcasts WHERE is_active = 1 ORDER BY id DESC LIMIT 1")->fetch() ?: null;
+// BROADCAST LOGIC (City-wide or targeted to this barangay)
+$b_stmt = $pdo->prepare("
+    SELECT * FROM broadcasts
+    WHERE is_active = 1
+      AND (target_barangay IS NULL OR TRIM(target_barangay) = ''
+           OR LOWER(TRIM(target_barangay)) = LOWER(?)
+           OR LOWER(TRIM(target_barangay)) = LOWER(?))
+    ORDER BY id DESC LIMIT 1
+");
+$b_stmt->execute([$assigned_brgy, $alt_brgy]);
+$active_broadcast = $b_stmt->fetch() ?: null;
 
 $db_dismissed = 0;
+$sound_saved  = 1;
 try {
-    $stmt_d = $pdo->prepare("SELECT dismissed_broadcast_id FROM user_profiles WHERE user_id = ?");
+    $stmt_d = $pdo->prepare("SELECT dismissed_broadcast_id, COALESCE(sound_alert, 1) AS sound_alert FROM user_profiles WHERE user_id = ?");
     $stmt_d->execute([$user_id]);
     $d_res = $stmt_d->fetch();
     $db_dismissed = (int)($d_res['dismissed_broadcast_id'] ?? 0);
+    $sound_saved  = (int)($d_res['sound_alert'] ?? 1);
 } catch (Throwable $e) {
     $db_dismissed = 0;
 }

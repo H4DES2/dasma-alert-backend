@@ -10,10 +10,10 @@ $END_TIME   = strtotime('2026-09-23 13:42:00');
 
 // 1. Fetch available barangays or fallback to official 75
 $barangays = [];
-$b_res = $conn->query("SELECT name FROM barangays ORDER BY name ASC");
-if ($b_res && $b_res->num_rows > 0) {
-    while ($r = $b_res->fetch_assoc()) {
-        $barangays[] = trim($r['name']);
+$b_res = $pdo->query("SELECT name FROM barangays ORDER BY name ASC");
+if ($b_res) {
+    foreach ($b_res->fetchAll(PDO::FETCH_COLUMN) as $name) {
+        $barangays[] = trim($name);
     }
 }
 if (empty($barangays)) {
@@ -37,9 +37,9 @@ if (empty($barangays)) {
 
 // 2. Fetch reporter & officer IDs
 $users = [];
-$u_res = $conn->query("SELECT id, username, first_name FROM users LIMIT 30");
+$u_res = $pdo->query("SELECT id, username, first_name FROM users LIMIT 30");
 if ($u_res) {
-    while ($u = $u_res->fetch_assoc()) { $users[] = $u; }
+    $users = $u_res->fetchAll();
 }
 if (empty($users)) {
     $users = [['id' => 1, 'username' => 'admin', 'first_name' => 'Officer']];
@@ -109,21 +109,36 @@ $severities = ['Critical', 'Major', 'Minor'];
 
 echo "Inserting 500 incidents in bulk...\n";
 
-$conn->begin_transaction();
+$pdo->beginTransaction();
 
 try {
-    $conn->query("DELETE FROM incident_logs WHERE incident_id IN (SELECT id FROM incidents WHERE status = 'archived')");
-    $conn->query("DELETE FROM incidents WHERE status = 'archived'");
+    $pdo->exec("DELETE FROM incident_logs WHERE incident_id IN (SELECT id FROM incidents WHERE lower(status) = 'archived')");
+    $pdo->exec("DELETE FROM incidents WHERE lower(status) = 'archived'");
+
+    $inc_stmt = $pdo->prepare("
+        INSERT INTO incidents 
+            (reported_by, incident_type, severity, barangay, latitude, longitude, status, is_verified, verified_by, backup_requested, created_at) 
+        VALUES (?, ?, ?, ?, ?, ?, 'archived', 1, ?, 0, ?)
+        RETURNING id
+    ");
+    $log_stmt = $pdo->prepare("
+        INSERT INTO incident_logs (incident_id, user_id, log_message, created_at) VALUES 
+            (?, ?, ?, ?),
+            (?, ?, ?, ?),
+            (?, ?, ?, ?),
+            (?, ?, ?, ?)
+    ");
+
     for ($i = 0; $i < $TARGET_COUNT; $i++) {
         $created_ts = mt_rand($START_TIME, $END_TIME);
         $created_str = date('Y-m-d H:i:s', $created_ts);
 
         $cat_key = array_rand($incident_catalog);
         $cat = $incident_catalog[$cat_key];
-        $type = $conn->real_escape_string($cat['types'][array_rand($cat['types'])]);
-        $user_report_text = $conn->real_escape_string($cat['logs'][array_rand($cat['logs'])]);
+        $type = $cat['types'][array_rand($cat['types'])];
+        $user_report_text = $cat['logs'][array_rand($cat['logs'])];
 
-        $barangay = $conn->real_escape_string($barangays[$i % count($barangays)]);
+        $barangay = $barangays[$i % count($barangays)];
         $sev = $severities[mt_rand(0, count($severities) - 1)];
 
         $lat = 14.280000 + (mt_rand(0, 80000) / 1000000);
@@ -133,15 +148,12 @@ try {
         $reporter_id = (int)$reporter_user['id'];
 
         $officer_user = $users[array_rand($users)];
-        $officer_name = $conn->real_escape_string(!empty($officer_user['first_name']) ? $officer_user['first_name'] : $officer_user['username']);
+        $officer_name = !empty($officer_user['first_name']) ? $officer_user['first_name'] : $officer_user['username'];
         $officer_id = (int)$officer_user['id'];
 
         // 1. Insert single incident
-        $sql_inc = "INSERT INTO incidents 
-            (reported_by, incident_type, severity, barangay, latitude, longitude, status, is_verified, verified_by, backup_requested, created_at) 
-            VALUES ($reporter_id, '$type', '$sev', '$barangay', $lat, $lng, 'archived', 1, '$officer_name', 0, '$created_str')";
-        $conn->query($sql_inc);
-        $inc_id = $conn->insert_id;
+        $inc_stmt->execute([$reporter_id, $type, $sev, $barangay, $lat, $lng, $officer_name, $created_str]);
+        $inc_id = (int)$inc_stmt->fetchColumn();
 
         // Timestamps for logs
         $v_str = date('Y-m-d H:i:s', $created_ts + mt_rand(60, 180));
@@ -150,17 +162,17 @@ try {
         $team  = $team_names[array_rand($team_names)];
 
         // 2. Insert all 4 timeline logs in one single SQL query per incident
-        $sql_logs = "INSERT INTO incident_logs (incident_id, user_id, log_message, created_at) VALUES 
-            ($inc_id, $reporter_id, 'REPORTER LOG: $user_report_text', '$created_str'),
-            ($inc_id, $officer_id, 'Incident verified by $officer_name.', '$v_str'),
-            ($inc_id, $officer_id, 'Unit arrived on scene.', '$a_str'),
-            ($inc_id, $officer_id, 'Unit [$team] RESOLVED the incident. Remarks: Operation completed safely.', '$r_str')";
-        $conn->query($sql_logs);
+        $log_stmt->execute([
+            $inc_id, $reporter_id, "REPORTER LOG: $user_report_text", $created_str,
+            $inc_id, $officer_id, "Incident verified by $officer_name.", $v_str,
+            $inc_id, $officer_id, "Unit arrived on scene.", $a_str,
+            $inc_id, $officer_id, "Unit [$team] RESOLVED the incident. Remarks: Operation completed safely.", $r_str,
+        ]);
     }
 
-    $conn->commit();
+    $pdo->commit();
     echo "SUCCESS: 500 incidents and 2,000 logs inserted successfully!";
 } catch (Throwable $e) {
-    $conn->rollback();
+    $pdo->rollBack();
     echo "ERROR: " . $e->getMessage();
 }

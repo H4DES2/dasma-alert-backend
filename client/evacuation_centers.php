@@ -5,13 +5,13 @@ require_once '../php/auth.php';
 
 if (!isset($auth)) { $auth = new Auth($pdo); }
 
-if (!$auth->isAdmin()) {
+$role = $_SESSION['role'] ?? '';
+if (!$auth->is_logged_in() || !in_array($role, ['admin', 'barangay_admin', 'superadmin'], true)) {
     header("Location: ../php/login.php");
     exit();
 }
 
-$role = $_SESSION['role'];
-$user_id = $_SESSION['user_id'];
+$user_id = (int)($_SESSION['user_id'] ?? 0);
 
 // 🚀 ROBUST JURISDICTION FETCH WITH ALIASES
 $stmt = $pdo->prepare("SELECT barangay FROM users WHERE id = ?");

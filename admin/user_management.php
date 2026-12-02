@@ -7,7 +7,7 @@ if (session_status() === PHP_SESSION_NONE) {
 require_once '../php/auth.php';
 
 if (!isset($auth) || !($auth instanceof Auth)) { 
-    $auth = new Auth($conn); 
+    $auth = new Auth($pdo); 
 }
 
 if (!$auth->isSuperAdmin()) {
@@ -19,7 +19,7 @@ $current_admin_id = (int)($_SESSION['user_id'] ?? 0);
 session_write_close();
 
 // Join user_profiles to retrieve full name and contact number
-$users_result = $conn->query("
+$users_result = $pdo->query("
     SELECT 
         u.id, 
         u.username, 
@@ -41,8 +41,8 @@ $admin_users = [];
 $responder_users = [];
 $citizen_users = [];
 
-while ($row = $users_result->fetch_assoc()) {
-    if ($row['status'] === 'pending') {
+while ($row = $users_result->fetch()) {
+    if (strtolower($row['status'] ?? '') === 'pending') {
         $pending_users[] = $row;
     } elseif ($row['role'] === 'superadmin') {
         $superadmin_users[] = $row;

@@ -11,7 +11,7 @@ $s_stmt->execute([$s_user_id]);
 $s_prefs = $s_stmt->fetch() ?: [];
 
 $user_role = $s_prefs['role'] ?? ($_SESSION['role'] ?? 'user');
-$is_admin  = in_array($user_role, ['superadmin', 'admin']);
+$is_admin  = in_array($user_role, ['superadmin', 'admin', 'barangay_admin'], true);
 
 $_allowed_themes = ['light','dark'];
 $_allowed_fonts  = ['14px','16px','18px','20px'];

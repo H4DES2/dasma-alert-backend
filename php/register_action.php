@@ -27,18 +27,10 @@ if ($action === 'request_otp') {
     }
 
     // Check if username or email is already registered
-    /** @var \mysqli $conn */
-    $check_stmt = $conn->prepare("SELECT id FROM users WHERE username = ? OR email = ? LIMIT 1");
-    if ($check_stmt) {
-        $check_stmt->bind_param("ss", $username, $email);
-        $check_stmt->execute();
-        $check_res = $check_stmt->get_result();
-        $is_taken  = ($check_res && $check_res->num_rows > 0);
-        $check_stmt->close();
-
-        if ($is_taken) {
-            die("Username or Email is already registered.");
-        }
+    $check_stmt = $pdo->prepare("SELECT id FROM users WHERE lower(username) = lower(?) OR lower(email) = lower(?) LIMIT 1");
+    $check_stmt->execute([$username, $email]);
+    if ($check_stmt->fetchColumn()) {
+        die("Username or Email is already registered.");
     }
 
     // 6-Character Cryptographically Secure Alphanumeric OTP
@@ -102,38 +94,26 @@ if ($action === 'verify_otp') {
     $role   = 'user';
     $status = 'pending';
 
-    /** @var \mysqli $conn */
-    $stmt = $conn->prepare("INSERT INTO users (username, email, password, role, status, first_name, last_name) VALUES (?, ?, ?, ?, ?, ?, ?)");
-    if (!$stmt) {
-        die("SQL Error: " . $conn->error);
-    }
+    try {
+        $stmt = $pdo->prepare("INSERT INTO users (username, email, password, role, status, first_name, last_name) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id");
+        $stmt->execute([
+            $data['username'],
+            $data['email'],
+            $data['password'],
+            $role,
+            $status,
+            $data['first_name'],
+            $data['last_name']
+        ]);
+        $new_user_id = (int)$stmt->fetchColumn();
 
-    $stmt->bind_param("sssssss",
-        $data['username'],
-        $data['email'],
-        $data['password'],
-        $role,
-        $status,
-        $data['first_name'],
-        $data['last_name']
-    );
-
-    if ($stmt->execute()) {
-        $new_user_id = $stmt->insert_id;
-        $stmt->close();
-
-        $profile_stmt = $conn->prepare("INSERT INTO user_profiles (user_id, phone_number, theme, font_size, sound_alert) VALUES (?, ?, 'light', '16px', 1)");
-        if ($profile_stmt) {
-            $profile_stmt->bind_param("is", $new_user_id, $data['phone_number']);
-            $profile_stmt->execute();
-            $profile_stmt->close();
-        }
+        $profile_stmt = $pdo->prepare("INSERT INTO user_profiles (user_id, phone_number, theme, font_size, sound_alert) VALUES (?, ?, 'light', '16px', 1)");
+        $profile_stmt->execute([$new_user_id, $data['phone_number']]);
 
         unset($_SESSION['pending_signup']);
         echo "account_created";
-    } else {
-        echo "db_error: " . $stmt->error;
-        $stmt->close();
+    } catch (Throwable $e) {
+        echo "db_error: " . $e->getMessage();
     }
     exit();
 }

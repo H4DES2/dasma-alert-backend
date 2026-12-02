@@ -7,7 +7,7 @@ if (session_status() === PHP_SESSION_NONE) {
 require_once '../php/auth.php';
 
 if (!isset($auth) || !($auth instanceof Auth)) { 
-    $auth = new Auth($conn); 
+    $auth = new Auth($pdo); 
 }
 
 if (isset($_POST['logout']) || isset($_GET['logout'])) {
@@ -29,30 +29,28 @@ $user_id = (int)($_SESSION['user_id'] ?? 0);
 session_write_close();
 
 // 1. Fetch user data
-$u_stmt = $conn->prepare("
-    SELECT u.barangay, IFNULL(p.sound_alert, 0) as sound_alert 
+$u_stmt = $pdo->prepare("
+    SELECT u.barangay, COALESCE(p.sound_alert, 0) as sound_alert 
     FROM users u 
     LEFT JOIN user_profiles p ON u.id = p.user_id 
     WHERE u.id = ?
 ");
-$u_stmt->bind_param("i", $user_id);
-$u_stmt->execute();
-$u_data = $u_stmt->get_result()->fetch_assoc() ?? [];
-$u_stmt->close();
+$u_stmt->execute([$user_id]);
+$u_data = $u_stmt->fetch() ?: [];
 
 $my_brgy     = $u_data['barangay'] ?? '';
 $sound_saved = (int)($u_data['sound_alert'] ?? 0);
 
 $barangays = [];
 if ($role === 'superadmin') {
-    $b_res = $conn->query("SELECT name FROM barangays WHERE status = 'active' ORDER BY name ASC");
+    $b_res = $pdo->query("SELECT name FROM barangays WHERE lower(status) = 'active' ORDER BY name ASC");
     if ($b_res) {
-        $barangays = array_column($b_res->fetch_all(MYSQLI_ASSOC), 'name');
+        $barangays = $b_res->fetchAll(PDO::FETCH_COLUMN);
     }
 }
-$active_broadcast = ($res = $conn->query("SELECT id, title, message, severity FROM broadcasts WHERE is_active = 1 ORDER BY id DESC LIMIT 1")) ? $res->fetch_assoc() : null;
+$active_broadcast = ($res = $pdo->query("SELECT id, title, message, severity FROM broadcasts WHERE is_active = 1 ORDER BY id DESC LIMIT 1")) ? ($res->fetch() ?: null) : null;
 $show_banner      = ($role !== 'superadmin' && $active_broadcast && $active_broadcast['id'] != ($_COOKIE['dismissed_broadcast_id'] ?? 0));
-function getReadableLocation($lat, $lng, $fallbackText) {
+function getReadableLocation(float|int|string $lat, float|int|string $lng, string $fallbackText): string {
     if ($fallbackText !== "Locating..." && $fallbackText !== "Unknown Area" && !strpos($fallbackText, "+")) {
         return $fallbackText;
     }

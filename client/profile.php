@@ -33,7 +33,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_FILES['profile_photo'])) {
     $allowed_types = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
     $finfo = finfo_open(FILEINFO_MIME_TYPE);
     $mime = finfo_file($finfo, $file['tmp_name']);
-    finfo_close($finfo);
+    unset($finfo);
 
     if (!in_array($mime, $allowed_types) || !@getimagesize($file['tmp_name'])) {
         echo json_encode(['success' => false, 'message' => 'Only JPG, PNG, WEBP, and GIF images are allowed.']);
@@ -63,7 +63,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_FILES['profile_photo'])) {
 
     $response  = curl_exec($ch);
     $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    unset($ch);
 
     $json_res = json_decode($response, true);
     if ($http_code === 200 && !empty($json_res['secure_url'])) {
@@ -94,9 +94,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     $position = trim($_POST['position'] ?? '');
     $barangay = trim($_POST['barangay'] ?? '');
 
-    // Update users table
-    $u_stmt = $pdo->prepare("UPDATE users SET first_name = ?, last_name = ?, barangay = ? WHERE id = ?");
-    $u_stmt->execute([$first_name, $last_name, $barangay, $user_id]);
+    // Update users table (only superadmins can reassign barangay jurisdiction)
+    if ($current_role === 'superadmin') {
+        $u_stmt = $pdo->prepare("UPDATE users SET first_name = ?, last_name = ?, barangay = ? WHERE id = ?");
+        $u_stmt->execute([$first_name, $last_name, $barangay, $user_id]);
+    } else {
+        $u_stmt = $pdo->prepare("UPDATE users SET first_name = ?, last_name = ? WHERE id = ?");
+        $u_stmt->execute([$first_name, $last_name, $user_id]);
+    }
 
     // Upsert user_profiles table
     $p_stmt = $pdo->prepare("
@@ -197,14 +202,15 @@ if (!empty($raw_photo) && $raw_photo !== 'NULL') {
                     
                     <div class="grid-cell full-width">
                         <label>Assigned Barangay</label>
-                        <select id="barangay">
+                        <select id="barangay" <?= ($current_role !== 'superadmin') ? 'disabled style="opacity:0.7;"' : '' ?>>
                             <option value="" disabled <?php echo empty($assigned_brgy) ? 'selected' : ''; ?>>Select a Barangay</option>
                             <?php
                             $b_res = $pdo->query("SELECT name FROM barangays WHERE lower(status) = 'active' ORDER BY name ASC");
                             foreach ($b_res->fetchAll() as $row) {
                                 $brgy = $row['name'];
+                                $safe_brgy = htmlspecialchars($brgy, ENT_QUOTES, 'UTF-8');
                                 $selected = ($assigned_brgy === $brgy) ? 'selected' : '';
-                                echo "<option value=\"$brgy\" $selected>$brgy</option>";
+                                echo "<option value=\"{$safe_brgy}\" {$selected}>{$safe_brgy}</option>";
                             }
                             ?>
                         </select>

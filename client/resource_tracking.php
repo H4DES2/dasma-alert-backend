@@ -5,13 +5,13 @@ require_once '../php/auth.php';
 
 if (!isset($auth) || !($auth instanceof Auth)) { $auth = new Auth($pdo); }
 
-if (!$auth->is_logged_in()) {
+$role = $_SESSION['role'] ?? '';
+if (!$auth->is_logged_in() || !in_array($role, ['admin', 'barangay_admin', 'superadmin'], true)) {
     header("Location: ../php/login.php");
     exit();
 }
 
-$role = $_SESSION['role'];
-$user_id = $_SESSION['user_id'];
+$user_id = (int)($_SESSION['user_id'] ?? 0);
 
 // --- GET LOCAL BARANGAY ---
 $u_stmt = $pdo->prepare("SELECT barangay FROM users WHERE id = ?");
@@ -175,7 +175,7 @@ if (!empty($teams)) {
                                 $st_clean = strtolower(trim($team['status']));
                                 $badge_class = ($st_clean === 'operational' || $st_clean === 'available') ? 'available' : $st_clean;
                             ?>
-                             <tr class="clickable-row" onclick="viewTeamMembers(<?php echo $team['id']; ?>, '<?php echo addslashes($team['team_name']); ?>')">
+                             <tr class="clickable-row" onclick="viewTeamMembers(<?php echo (int)$team['id']; ?>, <?= htmlspecialchars(json_encode($team['team_name'] ?? ''), ENT_QUOTES, 'UTF-8') ?>)">
                                 <td><strong><?php echo htmlspecialchars($team['team_name']); ?></strong> <i class='bx bx-chevron-right mobile-expand-icon'></i></td>
                                 <td><i class='bx <?php echo $type_icon; ?>' style="font-size: 1.2rem; vertical-align: middle; margin-right: 8px; opacity: 0.7;"></i> <?php echo htmlspecialchars($team['team_type']); ?></td>
                                 <td><span class="badge <?php echo $badge_class; ?>"><?php echo strtoupper($team['status']); ?></span></td>

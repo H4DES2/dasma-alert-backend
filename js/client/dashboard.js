@@ -147,12 +147,14 @@ function dismissBroadcast(id) {
 }
 
 function fetchWeather() {
+    const tempEl = document.getElementById('weather-temp');
+    const labelEl = document.getElementById('weather-label');
+    if (!tempEl && !labelEl) return;
+
     fetch('https://api.open-meteo.com/v1/forecast?latitude=14.3294&longitude=120.9368&current=temperature_2m,weather_code&timezone=Asia%2FManila')
         .then(res => res.json())
         .then(w => {
             if (w.current) { 
-                const tempEl = document.getElementById('weather-temp');
-                const labelEl = document.getElementById('weather-label');
                 const currentTemp = Math.round(w.current.temperature_2m);
                 if (tempEl) tempEl.innerText = `Weather: ${currentTemp}°C`; 
                 if (labelEl) {

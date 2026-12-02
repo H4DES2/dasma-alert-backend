@@ -135,7 +135,7 @@
             })
             .catch(err => {
                 alertBox.className = 'alert-box alert-error';
-                alertBox.innerHTML = "<b>ERROR:</b> " + err.message;
+                alertBox.textContent = "ERROR: " + err.message;
                 alertBox.style.display = 'block';
                 saveBtn.innerHTML = "<i class='bx bxs-edit'></i> SAVE CHANGES"; 
                 saveBtn.disabled = false;

@@ -14,7 +14,7 @@ ob_start();
 require_once '../php/auth.php';
 require_once __DIR__ . '/triage_helpers.php';
 
-$auth = new Auth($conn);
+$auth = new Auth($pdo);
 
 if (!$auth->is_logged_in()) {
     ob_end_clean();
@@ -30,18 +30,16 @@ $admin_brgy = '';
 
 // Always resolve live barangay and role directly from the database for the active user
 if ($user_id > 0) {
-    $u_stmt = $conn->prepare("SELECT barangay, role FROM users WHERE id = ?");
+    $u_stmt = $pdo->prepare("SELECT barangay, role FROM users WHERE id = ?");
     if ($u_stmt) {
-        $u_stmt->bind_param("i", $user_id);
-        $u_stmt->execute();
-        if ($u_row = $u_stmt->get_result()->fetch_assoc()) {
+        $u_stmt->execute([$user_id]);
+        if ($u_row = $u_stmt->fetch()) {
             $admin_brgy = trim($u_row['barangay'] ?? '');
             if (!empty($u_row['role'])) {
                 $role = trim($u_row['role']);
                 $_SESSION['role'] = $role;
             }
         }
-        $u_stmt->close();
     }
 } else {
     $admin_brgy = trim($_SESSION['barangay'] ?? '');
@@ -54,13 +52,12 @@ $_SESSION['barangay'] = $admin_brgy;
 
 session_write_close();
 
-if (handleTriageAdminAction($conn, $action, $role)) {
+if (handleTriageAdminAction($pdo, $action, $role)) {
     exit();
 }
 
-session_write_close();
 $ADMIN_TIER_ROLES = ['admin', 'barangay_admin', 'superadmin'];
-function requireRole(array $allowedRoles, $role) {
+function requireRole(array $allowedRoles, string $role): void {
     if (!in_array($role, $allowedRoles, true)) {
         if (ob_get_level() > 0) { ob_end_clean(); }
         header('Content-Type: application/json');
@@ -69,7 +66,7 @@ function requireRole(array $allowedRoles, $role) {
         exit();
     }
 }
-function broadcastToAllDevices(mysqli $conn, string $title, string $body, array $extraData = [], ?string $target_brgy = null): void {
+function broadcastToAllDevices(PDO $pdo, string $title, string $body, array $extraData = [], ?string $target_brgy = null): void {
     try {
         if (!function_exists('sendPushNotification') || !function_exists('getFirebaseAccessToken')) {
             error_log('[Broadcast] send_push_notification.php was not loaded');
@@ -77,7 +74,6 @@ function broadcastToAllDevices(mysqli $conn, string $title, string $body, array 
         }
 
         $params = [];
-        $types = '';
         
         // Geofenced device query: target specific barangay citizens or all
         if (!empty($target_brgy) && strcasecmp($target_brgy, 'all') !== 0) {
@@ -90,46 +86,38 @@ function broadcastToAllDevices(mysqli $conn, string $title, string $body, array 
             ";
             $alt_b = (strcasecmp($target_brgy, 'Burol') === 0) ? 'Burol Main' : $target_brgy;
             $params = [$target_brgy, $alt_b];
-            $types = "ss";
         } else {
             $sql = "SELECT DISTINCT device_token FROM user_device_tokens WHERE device_token IS NOT NULL AND device_token != ''";
         }
 
-        $stmt = $conn->prepare($sql);
-        if (!$stmt) return;
-        if (!empty($params)) {
-            $stmt->bind_param($types, ...$params);
-        }
-        $stmt->execute();
-        $res = $stmt->get_result();
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($params);
+        $tokens = $stmt->fetchAll(PDO::FETCH_COLUMN);
 
-        if (!$res || $res->num_rows === 0) {
-            $stmt->close();
+        if (empty($tokens)) {
             return;
         }
 
         $access_token = getFirebaseAccessToken();
         if ($access_token === '') {
             error_log('[Broadcast] No FCM access token');
-            $stmt->close();
             return;
         }
 
         $sent = 0; $failed = 0;
-        while ($row = $res->fetch_assoc()) {
-            if (!empty($row['device_token'])) {
-                sendPushNotification($access_token, 'dasma-alert', $row['device_token'], $title, $body, $extraData)
+        foreach ($tokens as $tok) {
+            if (!empty($tok)) {
+                sendPushNotification($access_token, 'dasma-alert', $tok, $title, $body, $extraData)
                     ? $sent++ : $failed++;
             }
         }
-        $stmt->close();
         error_log("[Broadcast Geofenced] target=$target_brgy sent=$sent failed=$failed");
     } catch (Throwable $e) {
         error_log("[Broadcast Exception] " . $e->getMessage());
     }
 }
 
-function resolveBarangaySector(mysqli $conn, float $lat, float $lng, string $fallback = 'Unassigned Sector'): string {
+function resolveBarangaySector(PDO $pdo, float $lat, float $lng, string $fallback = 'Unassigned Sector'): string {
     if (strcasecmp(trim($fallback), 'Burol Main') === 0) {
         $fallback = 'Burol';
     }
@@ -138,49 +126,40 @@ function resolveBarangaySector(mysqli $conn, float $lat, float $lng, string $fal
         return $fallback;
     }
 
-    // 1. FAST INDEXED LOOKUP: Point-in-Polygon (O(1) with Spatial Index)
-    $point_wkt = "POINT($lat $lng)";
-    $sql_fast = "
-        SELECT name 
-        FROM barangays 
-        WHERE boundary IS NOT NULL 
-          AND ST_Contains(boundary, ST_GeomFromText(?, 4326))
-        LIMIT 1
-    ";
-    
-    $stmt = $conn->prepare($sql_fast);
-    if ($stmt) {
-        $stmt->bind_param("s", $point_wkt);
-        $stmt->execute();
-        $result = $stmt->get_result();
-        if ($row = $result->fetch_assoc()) {
-            $stmt->close();
+    try {
+        // 1. FAST INDEXED LOOKUP: Point-in-Polygon (PostGIS uses X=lng, Y=lat)
+        $sql_fast = "
+            SELECT name 
+            FROM barangays 
+            WHERE boundary IS NOT NULL 
+              AND ST_Contains(boundary::geometry, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+            LIMIT 1
+        ";
+        
+        $stmt = $pdo->prepare($sql_fast);
+        $stmt->execute([$lng, $lat]);
+        if ($row = $stmt->fetch()) {
             $sector = trim($row['name']);
             return (strcasecmp($sector, 'Burol Main') === 0) ? 'Burol' : $sector;
         }
-        $stmt->close();
-    }
 
-    // 2. FALLBACK ONLY IF OUTSIDE GEOFENCE BOUNDS: Bounding Box centroid distance
-    $sql_fallback = "
-        SELECT name
-        FROM barangays
-        WHERE boundary IS NOT NULL
-        ORDER BY ST_Distance_Sphere(ST_Centroid(boundary), ST_GeomFromText(?, 4326)) ASC
-        LIMIT 1
-    ";
+        // 2. FALLBACK ONLY IF OUTSIDE GEOFENCE BOUNDS: Centroid distance
+        $sql_fallback = "
+            SELECT name
+            FROM barangays
+            WHERE boundary IS NOT NULL
+            ORDER BY ST_DistanceSphere(ST_Centroid(boundary::geometry), ST_SetSRID(ST_MakePoint(?, ?), 4326)) ASC
+            LIMIT 1
+        ";
 
-    $stmt_fb = $conn->prepare($sql_fallback);
-    if ($stmt_fb) {
-        $stmt_fb->bind_param("s", $point_wkt);
-        $stmt_fb->execute();
-        $result = $stmt_fb->get_result();
-        if ($row = $result->fetch_assoc()) {
-            $stmt_fb->close();
+        $stmt_fb = $pdo->prepare($sql_fallback);
+        $stmt_fb->execute([$lng, $lat]);
+        if ($row = $stmt_fb->fetch()) {
             $sector = trim($row['name']);
             return (strcasecmp($sector, 'Burol Main') === 0) ? 'Burol' : $sector;
         }
-        $stmt_fb->close();
+    } catch (Throwable $e) {
+        error_log("[resolveBarangaySector] " . $e->getMessage());
     }
 
     return $fallback;
@@ -189,71 +168,53 @@ function resolveBarangaySector(mysqli $conn, float $lat, float $lng, string $fal
 // =========================================================================================
 // AUTO-REPAIR SYSTEM
 // =========================================================================================
-$check_col = $conn->query("SHOW COLUMNS FROM incidents LIKE 'verified_by'");
-if ($check_col && $check_col->num_rows === 0) {
-    $conn->query("ALTER TABLE incidents ADD COLUMN backup_requested TINYINT(1) DEFAULT 0");
-    $conn->query("ALTER TABLE incidents ADD COLUMN is_verified TINYINT(1) DEFAULT 0");
-    $conn->query("ALTER TABLE incidents ADD COLUMN verified_by VARCHAR(255) DEFAULT NULL"); 
-    $conn->query("ALTER TABLE incidents ADD COLUMN severity VARCHAR(50) DEFAULT 'Pending'");
-    $conn->query("ALTER TABLE incidents ADD COLUMN admin_remarks TEXT DEFAULT NULL");
-}
-$check_backup_cols = $conn->query("SHOW COLUMNS FROM incidents LIKE 'backup_target'");
-if ($check_backup_cols && $check_backup_cols->num_rows === 0) {
-    $conn->query("ALTER TABLE incidents ADD COLUMN backup_target VARCHAR(50) DEFAULT 'none'");
-    $conn->query("ALTER TABLE incidents ADD COLUMN backup_status VARCHAR(50) DEFAULT 'none'");
-}
-// In the AUTO-REPAIR SYSTEM block:
-$conn->query("ALTER TABLE response_teams MODIFY COLUMN status VARCHAR(50) NOT NULL DEFAULT 'operational'");
-$conn->query("UPDATE response_teams SET status = 'operational' WHERE LOWER(TRIM(status)) = 'available'");
-
-$check_boundary = $conn->query("SHOW COLUMNS FROM barangays LIKE 'boundary'");
-if ($check_boundary && $check_boundary->num_rows === 0) {
-    $conn->query("ALTER TABLE barangays ADD COLUMN boundary MULTIPOLYGON NULL SRID 4326");
-    @$conn->query("CREATE SPATIAL INDEX idx_barangay_boundary ON barangays(boundary)");
-}
-$conn->query("CREATE TABLE IF NOT EXISTS incident_logs (
-    id INT AUTO_INCREMENT PRIMARY KEY,
-    incident_id INT NOT NULL,
-    user_id INT NOT NULL,
-    log_message TEXT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-)");
-$check_col_up = $conn->query("SHOW COLUMNS FROM user_profiles LIKE 'is_online'");
-if ($check_col_up && $check_col_up->num_rows === 0) {
-    $conn->query("ALTER TABLE user_profiles ADD COLUMN is_online TINYINT(1) DEFAULT 0");
-}
-$check_evac_col = $conn->query("SHOW COLUMNS FROM evacuation_centers LIKE 'facility_type'");
-if ($check_evac_col && $check_evac_col->num_rows === 0) {
-    $conn->query("ALTER TABLE evacuation_centers ADD COLUMN facility_type ENUM('permanent', 'temporary') NOT NULL DEFAULT 'temporary'");
+try {
+    $pdo->exec("ALTER TABLE incidents ADD COLUMN IF NOT EXISTS backup_requested SMALLINT DEFAULT 0");
+    $pdo->exec("ALTER TABLE incidents ADD COLUMN IF NOT EXISTS is_verified SMALLINT DEFAULT 0");
+    $pdo->exec("ALTER TABLE incidents ADD COLUMN IF NOT EXISTS verified_by VARCHAR(255) DEFAULT NULL");
+    $pdo->exec("ALTER TABLE incidents ADD COLUMN IF NOT EXISTS severity VARCHAR(50) DEFAULT 'Pending'");
+    $pdo->exec("ALTER TABLE incidents ADD COLUMN IF NOT EXISTS admin_remarks TEXT DEFAULT NULL");
+    $pdo->exec("ALTER TABLE incidents ADD COLUMN IF NOT EXISTS backup_target VARCHAR(50) DEFAULT 'none'");
+    $pdo->exec("ALTER TABLE incidents ADD COLUMN IF NOT EXISTS backup_status VARCHAR(50) DEFAULT 'none'");
+    $pdo->exec("UPDATE response_teams SET status = 'operational' WHERE LOWER(TRIM(status)) = 'available'");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS incident_logs (
+        id INT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        incident_id INT NOT NULL,
+        user_id INT NOT NULL,
+        log_message TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )");
+    $pdo->exec("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS is_online SMALLINT DEFAULT 0");
+    $pdo->exec("ALTER TABLE evacuation_centers ADD COLUMN IF NOT EXISTS facility_type VARCHAR(20) NOT NULL DEFAULT 'temporary'");
+} catch (Throwable $e) {
+    error_log('[Auto-Repair] ' . $e->getMessage());
 }
 // =========================================================================================
 // Rate limiting guard for mutating administrative operations
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $conn->query("CREATE TABLE IF NOT EXISTS admin_action_rate_limits (
-        id INT AUTO_INCREMENT PRIMARY KEY,
+    $pdo->exec("CREATE TABLE IF NOT EXISTS admin_action_rate_limits (
+        id INT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
         admin_id INT NOT NULL,
         action VARCHAR(50) NOT NULL,
-        action_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        INDEX idx_admin_action (admin_id, action, action_time)
+        action_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_admin_action ON admin_action_rate_limits (admin_id, action, action_time)");
 
     $tracked_action = $_POST['action'] ?? 'unknown_action';
     
     // Ignore benign non-mutating updates like audio/ui preferences
     if ($tracked_action !== 'save_preferences' && $user_id) {
-        $stmt_rate = $conn->prepare("
-            SELECT COUNT(*) as count 
+        $stmt_rate = $pdo->prepare("
+            SELECT COUNT(*) 
             FROM admin_action_rate_limits 
             WHERE admin_id = ? 
-              AND action_time >= (NOW() - INTERVAL 10 SECOND)
+              AND action_time >= (NOW() - INTERVAL '10 seconds')
         ");
-        $stmt_rate->bind_param("i", $user_id);
-        $stmt_rate->execute();
-        $rate_check = $stmt_rate->get_result()->fetch_assoc();
-        $stmt_rate->close();
+        $stmt_rate->execute([$user_id]);
+        $rate_count = (int)$stmt_rate->fetchColumn();
 
         // Cap admin dispatches and mutates to max 10 requests per 10 seconds
-        if (($rate_check['count'] ?? 0) >= 10) {
+        if ($rate_count >= 10) {
             if (ob_get_level() > 0) { ob_end_clean(); }
             header('Content-Type: application/json');
             http_response_code(429);
@@ -265,12 +226,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         // Record the executed action
-        $stmt_log_act = $conn->prepare("INSERT INTO admin_action_rate_limits (admin_id, action) VALUES (?, ?)");
-        if ($stmt_log_act) {
-            $stmt_log_act->bind_param("is", $user_id, $tracked_action);
-            $stmt_log_act->execute();
-            $stmt_log_act->close();
-        }
+        $stmt_log_act = $pdo->prepare("INSERT INTO admin_action_rate_limits (admin_id, action) VALUES (?, ?)");
+        $stmt_log_act->execute([$user_id, $tracked_action]);
     }
 }
 // Evidence Image Upload (Public Reports)
@@ -278,7 +235,7 @@ if (isset($_FILES['image']) && $_FILES['image']['error'] === UPLOAD_ERR_OK) {
     $a_allowed_mime = ["image/jpeg", "image/png", "image/gif", "image/webp"];
     $a_finfo = finfo_open(FILEINFO_MIME_TYPE);
     $a_mime  = finfo_file($a_finfo, $_FILES["image"]["tmp_name"]);
-    finfo_close($a_finfo);
+    unset($a_finfo);
 
     if (!in_array($a_mime, $a_allowed_mime) || !@getimagesize($_FILES["image"]["tmp_name"])) {
         echo "invalid_file_type"; 
@@ -303,7 +260,7 @@ if (isset($_FILES['image']) && $_FILES['image']['error'] === UPLOAD_ERR_OK) {
 
     $response  = curl_exec($ch);
     $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    unset($ch);
 
     $json_res = json_decode($response, true);
     if ($http_code === 200 && !empty($json_res['secure_url'])) {
@@ -318,10 +275,8 @@ if (isset($_POST['action']) && $_POST['action'] === 'delete_announcement') {
     requireRole($ADMIN_TIER_ROLES, $role);
     ob_end_clean();
     $id = (int)$_POST['id'];
-    $stmt = $conn->prepare("DELETE FROM announcements WHERE id=?");
-    $stmt->bind_param("i", $id);
-    $stmt->execute();
-    $stmt->close();
+    $stmt = $pdo->prepare("DELETE FROM announcements WHERE id=?");
+    $stmt->execute([$id]);
     echo "success";
     exit();
 }
@@ -331,23 +286,9 @@ if (isset($_POST['action']) && $_POST['action'] === 'save_announcement') {
     while (ob_get_level() > 0) { ob_end_clean(); }
 
     try {
-        $cols = [];
-        $col_res = $conn->query("SHOW COLUMNS FROM announcements");
-        if ($col_res) {
-            while ($c = $col_res->fetch_assoc()) {
-                $cols[] = $c['Field'];
-            }
-        }
-
-        if (!in_array('author_id', $cols)) {
-            $conn->query("ALTER TABLE announcements ADD COLUMN author_id INT DEFAULT NULL");
-        }
-        if (!in_array('image_path', $cols)) {
-            $conn->query("ALTER TABLE announcements ADD COLUMN image_path VARCHAR(500) DEFAULT NULL");
-        }
-        if (!in_array('target_barangay', $cols)) {
-            $conn->query("ALTER TABLE announcements ADD COLUMN target_barangay VARCHAR(100) NULL DEFAULT NULL");
-        }
+        $pdo->exec("ALTER TABLE announcements ADD COLUMN IF NOT EXISTS author_id INT DEFAULT NULL");
+        $pdo->exec("ALTER TABLE announcements ADD COLUMN IF NOT EXISTS image_path VARCHAR(500) DEFAULT NULL");
+        $pdo->exec("ALTER TABLE announcements ADD COLUMN IF NOT EXISTS target_barangay VARCHAR(100) NULL DEFAULT NULL");
 
         $id        = isset($_POST['id']) && !empty($_POST['id']) ? (int)$_POST['id'] : null;
         $title     = trim($_POST['title'] ?? '');
@@ -365,7 +306,7 @@ if (isset($_POST['action']) && $_POST['action'] === 'save_announcement') {
             $a_allowed_mime = ["image/jpeg", "image/pjpeg", "image/png", "image/gif", "image/webp"];
             $a_finfo = finfo_open(FILEINFO_MIME_TYPE);
             $a_mime  = finfo_file($a_finfo, $_FILES["image"]["tmp_name"]);
-            finfo_close($a_finfo);
+            unset($a_finfo);
 
             $ext = strtolower(pathinfo($_FILES['image']['name'], PATHINFO_EXTENSION));
             $allowed_exts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'jfif'];
@@ -395,7 +336,7 @@ if (isset($_POST['action']) && $_POST['action'] === 'save_announcement') {
 
             $response  = curl_exec($ch);
             $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            curl_close($ch);
+            unset($ch);
 
             $json_res = json_decode($response, true);
             if ($http_code === 200 && !empty($json_res['secure_url'])) {
@@ -408,35 +349,28 @@ if (isset($_POST['action']) && $_POST['action'] === 'save_announcement') {
 
         if ($id) {
             if ($image_path) {
-                $stmt = $conn->prepare("UPDATE announcements SET title=?, message=?, image_path=? WHERE id=?");
-                $stmt->bind_param("sssi", $title, $message, $image_path, $id);
+                $stmt = $pdo->prepare("UPDATE announcements SET title=?, message=?, image_path=? WHERE id=?");
+                $stmt->execute([$title, $message, $image_path, $id]);
             } else {
-                $stmt = $conn->prepare("UPDATE announcements SET title=?, message=? WHERE id=?");
-                $stmt->bind_param("ssi", $title, $message, $id);
+                $stmt = $pdo->prepare("UPDATE announcements SET title=?, message=? WHERE id=?");
+                $stmt->execute([$title, $message, $id]);
             }
         } else {
-            $stmt = $conn->prepare("INSERT INTO announcements (author_id, title, message, image_path, target_barangay) VALUES (?, ?, ?, ?, ?)");
-            $stmt->bind_param("issss", $author_id, $title, $message, $image_path, $target_ann_brgy);
+            $stmt = $pdo->prepare("INSERT INTO announcements (author_id, title, message, image_path, target_barangay) VALUES (?, ?, ?, ?, ?)");
+            $stmt->execute([$author_id, $title, $message, $image_path, $target_ann_brgy]);
         }
 
-        if ($stmt->execute()) {
-            $stmt->close();
-
-            // 🔔 GEOFENCED PUSH NOTIFICATION
-            if (!$id) {
-                $brgy_prefix = $target_ann_brgy ? "[Brgy. {$target_ann_brgy}] " : "";
-                $ann_title = "📢 Advisory: " . $brgy_prefix . $title;
-                broadcastToAllDevices($conn, $ann_title, $message, [
-                    'type' => 'announcement',
-                    'target_barangay' => $target_ann_brgy ?? 'all'
-                ], $target_ann_brgy);
-            }
-
-            echo "success";
-        } else {
-            echo "Database Execute Error: " . $stmt->error;
-            $stmt->close();
+        // 🔔 GEOFENCED PUSH NOTIFICATION
+        if (!$id) {
+            $brgy_prefix = $target_ann_brgy ? "[Brgy. {$target_ann_brgy}] " : "";
+            $ann_title = "📢 Advisory: " . $brgy_prefix . $title;
+            broadcastToAllDevices($pdo, $ann_title, $message, [
+                'type' => 'announcement',
+                'target_barangay' => $target_ann_brgy ?? 'all'
+            ], $target_ann_brgy);
         }
+
+        echo "success";
     } catch (Throwable $e) {
         echo "Server Exception: " . $e->getMessage();
     }
@@ -459,34 +393,28 @@ if (isset($_POST['action']) && $_POST['action'] === 'escalate_to_superadmin') {
         $admin_name = trim(($_SESSION['first_name'] ?? '') . ' ' . ($_SESSION['last_name'] ?? '')) ?: ($_SESSION['username'] ?? 'Barangay Admin');
         $admin_brgy = $_SESSION['barangay'] ?? 'Local';
 
-        $conn->begin_transaction();
+        $pdo->beginTransaction();
         try {
             // Escalate target to superadmin
-            $stmt = $conn->prepare("
+            $pdo->exec("
                 UPDATE incidents 
                 SET backup_requested = 1,
                     backup_target = 'superadmin',
                     backup_status = 'escalated_superadmin'
                 WHERE id IN ($id_list)
             ");
-            $stmt->execute();
-            $stmt->close();
 
             // Insert audit logs
             $log_msg = "⚠️ ESCALATION TO CDRRMO SUPERADMIN: {$admin_name} (Brgy. {$admin_brgy}) requested City Backup. Reason: {$reason}";
-            $stmt_log = $conn->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
-            if ($stmt_log) {
-                foreach ($ids_array as $inc_id) {
-                    $stmt_log->bind_param("iis", $inc_id, $admin_id, $log_msg);
-                    $stmt_log->execute();
-                }
-                $stmt_log->close();
+            $stmt_log = $pdo->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
+            foreach ($ids_array as $inc_id) {
+                $stmt_log->execute([$inc_id, $admin_id, $log_msg]);
             }
 
-            $conn->commit();
+            $pdo->commit();
             echo json_encode(['success' => true, 'message' => 'Incident successfully escalated to CDRRMO Superadmin.']);
-        } catch (Exception $e) {
-            $conn->rollback();
+        } catch (Throwable $e) {
+            $pdo->rollBack();
             echo json_encode(['success' => false, 'message' => $e->getMessage()]);
         }
     } else {
@@ -508,32 +436,26 @@ if (isset($_POST['action']) && ($_POST['action'] === 'cancel_escalation' || $_PO
         $admin_name = trim(($_SESSION['first_name'] ?? '') . ' ' . ($_SESSION['last_name'] ?? '')) ?: ($_SESSION['username'] ?? 'Barangay Admin');
         $admin_brgy = $_SESSION['barangay'] ?? 'Local';
 
-        $conn->begin_transaction();
+        $pdo->beginTransaction();
         try {
-            $stmt = $conn->prepare("
+            $pdo->exec("
                 UPDATE incidents 
                 SET backup_requested = 0,
                     backup_target = 'none',
                     backup_status = 'none'
                 WHERE id IN ($id_list)
             ");
-            $stmt->execute();
-            $stmt->close();
 
             $log_msg = "↩️ BACKUP CANCELLED: {$admin_name} (Brgy. {$admin_brgy}) closed/recalled the backup request.";
-            $stmt_log = $conn->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
-            if ($stmt_log) {
-                foreach ($ids_array as $inc_id) {
-                    $stmt_log->bind_param("iis", $inc_id, $admin_id, $log_msg);
-                    $stmt_log->execute();
-                }
-                $stmt_log->close();
+            $stmt_log = $pdo->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
+            foreach ($ids_array as $inc_id) {
+                $stmt_log->execute([$inc_id, $admin_id, $log_msg]);
             }
 
-            $conn->commit();
+            $pdo->commit();
             echo json_encode(['success' => true, 'message' => 'Backup request cancelled.']);
-        } catch (Exception $e) {
-            $conn->rollback();
+        } catch (Throwable $e) {
+            $pdo->rollBack();
             echo json_encode(['success' => false, 'message' => $e->getMessage()]);
         }
     } else {
@@ -551,7 +473,7 @@ if (isset($_POST['action']) && $_POST['action'] === 'request_backup') {
     $ids_array = array_filter(array_map('intval', explode(',', $ids_raw)));
     if (!empty($ids_array)) {
         $id_list = implode(',', $ids_array);
-        $conn->query("
+        $pdo->exec("
             UPDATE incidents 
             SET backup_requested = 1,
                 backup_target = 'barangay',
@@ -570,8 +492,8 @@ if (isset($_POST['action']) && $_POST['action'] === 'admin_resolve_incident') {
     $ids_array = array_filter(array_map('intval', explode(',', $ids_raw)));
     if (!empty($ids_array)) {
         $id_list = implode(',', $ids_array);
-        $conn->query("UPDATE incidents SET status = 'resolved', backup_requested = 0 WHERE id IN ($id_list)");
-        $conn->query("UPDATE response_teams SET status = 'operational', current_incident_id = NULL WHERE current_incident_id IN ($id_list)");
+        $pdo->exec("UPDATE incidents SET status = 'resolved', backup_requested = 0 WHERE id IN ($id_list)");
+        $pdo->exec("UPDATE response_teams SET status = 'operational', current_incident_id = NULL WHERE current_incident_id IN ($id_list)");
     }
     echo json_encode(['success' => true]);
     exit();
@@ -589,20 +511,14 @@ if (isset($_POST['action']) && $_POST['action'] === 'confirm_verify') {
         $v_name = trim(($_SESSION['first_name'] ?? '') . ' ' . ($_SESSION['last_name'] ?? ''));
         if (empty($v_name)) { $v_name = $_SESSION['username'] ?? 'Barangay Admin'; }
 
-        $stmt = $conn->prepare("UPDATE incidents SET is_verified = 1, verified_by = ? WHERE id IN ($id_list)");
-        $stmt->bind_param("s", $v_name);
-        $stmt->execute();
-        $stmt->close();
+        $stmt = $pdo->prepare("UPDATE incidents SET is_verified = 1, verified_by = ? WHERE id IN ($id_list)");
+        $stmt->execute([$v_name]);
 
         $admin_id = (int)($_SESSION['user_id'] ?? 0);
         $log_msg = "Incident verified by {$v_name}.";
-        $stmt_log = $conn->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
-        if ($stmt_log) {
-            foreach ($ids_array as $inc_id) {
-                $stmt_log->bind_param("iis", $inc_id, $admin_id, $log_msg);
-                $stmt_log->execute();
-            }
-            $stmt_log->close();
+        $stmt_log = $pdo->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
+        foreach ($ids_array as $inc_id) {
+            $stmt_log->execute([$inc_id, $admin_id, $log_msg]);
         }
     }
     echo json_encode(['success' => true]);
@@ -627,11 +543,9 @@ if (isset($_POST['action']) && $_POST['action'] === 'reject_incident') {
         $admin_name = '';
         $admin_brgy_label = '';
         if ($admin_id > 0) {
-            $stmt_u = $conn->prepare("SELECT first_name, last_name, username, barangay, role FROM users WHERE id = ?");
-            $stmt_u->bind_param("i", $admin_id);
-            $stmt_u->execute();
-            $u_row = $stmt_u->get_result()->fetch_assoc();
-            $stmt_u->close();
+            $stmt_u = $pdo->prepare("SELECT first_name, last_name, username, barangay, role FROM users WHERE id = ?");
+            $stmt_u->execute([$admin_id]);
+            $u_row = $stmt_u->fetch();
             if ($u_row) {
                 $full = trim(($u_row['first_name'] ?? '') . ' ' . ($u_row['last_name'] ?? ''));
                 $admin_name = !empty($full) ? $full : ($u_row['username'] ?? 'Barangay Officer');
@@ -647,33 +561,27 @@ if (isset($_POST['action']) && $_POST['action'] === 'reject_incident') {
         $reject_summary = "Rejected by {$admin_name} ({$admin_brgy_label}) [{$reason_category}]" . (!empty($custom_notes) ? ": {$custom_notes}" : "");
 
         // 1. Mark incident as rejected
-        $stmt_inc = $conn->prepare("UPDATE incidents SET status = 'rejected', is_verified = 0, admin_remarks = ? WHERE id IN ($id_list)");
-        $stmt_inc->bind_param("s", $reject_summary);
-        $stmt_inc->execute();
-        $stmt_inc->close();
+        $stmt_inc = $pdo->prepare("UPDATE incidents SET status = 'rejected', is_verified = 0, admin_remarks = ? WHERE id IN ($id_list)");
+        $stmt_inc->execute([$reject_summary]);
 
         // 2. Free any assigned units back to operational
-        $conn->query("UPDATE response_teams SET current_incident_id = NULL, status = 'operational' WHERE current_incident_id IN ($id_list)");
+        $pdo->exec("UPDATE response_teams SET current_incident_id = NULL, status = 'operational' WHERE current_incident_id IN ($id_list)");
 
         // 3. Insert or update spam/rejection records
+        $upd_sr = $pdo->prepare("UPDATE spam_reports SET reason = ? WHERE incident_id = ?");
+        $ins_sr = $pdo->prepare("INSERT INTO spam_reports (incident_id, reason) VALUES (?, ?)");
         foreach ($ids_array as $inc_id) {
-            $stmt_sr = $conn->prepare("INSERT INTO spam_reports (incident_id, reason) VALUES (?, ?) ON DUPLICATE KEY UPDATE reason = VALUES(reason)");
-            if ($stmt_sr) {
-                $stmt_sr->bind_param("is", $inc_id, $reject_summary);
-                $stmt_sr->execute();
-                $stmt_sr->close();
+            $upd_sr->execute([$reject_summary, $inc_id]);
+            if ($upd_sr->rowCount() === 0) {
+                $ins_sr->execute([$inc_id, $reject_summary]);
             }
         }
 
         // 4. Record audit log
         $log_msg = "Incident rejected as {$reason_category} by {$admin_name} ({$admin_brgy_label})." . (!empty($custom_notes) ? " Notes: {$custom_notes}" : "");
-        $stmt_log = $conn->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
-        if ($stmt_log) {
-            foreach ($ids_array as $inc_id) {
-                $stmt_log->bind_param("iis", $inc_id, $admin_id, $log_msg);
-                $stmt_log->execute();
-            }
-            $stmt_log->close();
+        $stmt_log = $pdo->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
+        foreach ($ids_array as $inc_id) {
+            $stmt_log->execute([$inc_id, $admin_id, $log_msg]);
         }
 
         echo json_encode(['success' => true]);
@@ -698,10 +606,8 @@ if (isset($_POST['action']) && $_POST['action'] === 'verify_incident') {
 
     if (!empty($ids_array)) {
         $id_list = implode(',', $ids_array);
-        $stmt = $conn->prepare("UPDATE incidents SET is_verified = 1, verified_by = COALESCE(verified_by, ?), severity = ?, admin_remarks = ? WHERE id IN ($id_list)");
-        $stmt->bind_param("sss", $v_name, $new_severity, $remarks);
-        $stmt->execute();
-        $stmt->close();
+        $stmt = $pdo->prepare("UPDATE incidents SET is_verified = 1, verified_by = COALESCE(verified_by, ?), severity = ?, admin_remarks = ? WHERE id IN ($id_list)");
+        $stmt->execute([$v_name, $new_severity, $remarks]);
     }
     echo "success"; 
     exit();
@@ -728,39 +634,40 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         $out = fopen('php://output', 'w');
 
         fwrite($out, "-- ========================================================\n");
-        fwrite($out, "-- DASMA ALERT SYSTEM BACKUP\n");
+        fwrite($out, "-- DASMA ALERT SYSTEM BACKUP (PostgreSQL)\n");
         fwrite($out, "-- Generated: " . date('Y-m-d H:i:s') . "\n");
         fwrite($out, "-- ========================================================\n\n");
-        fwrite($out, "SET FOREIGN_KEY_CHECKS=0;\n\n");
+        fwrite($out, "BEGIN;\n\n");
+
+        $existing_tables = $pdo->query("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")->fetchAll(PDO::FETCH_COLUMN);
+        $existing_set = array_flip($existing_tables);
 
         foreach ($tables as $table) {
-            $check = $conn->query("SHOW TABLES LIKE '$table'");
-            if (!$check || $check->num_rows === 0) continue;
+            if (!isset($existing_set[$table])) continue;
+            $quotedTable = '"' . str_replace('"', '""', $table) . '"';
 
-            $create_res = $conn->query("SHOW CREATE TABLE `$table`");
-            if ($create_res && $row = $create_res->fetch_row()) {
-                fwrite($out, "-- Table structure for `$table`\n");
-                fwrite($out, "DROP TABLE IF EXISTS `$table`;\n");
-                fwrite($out, $row[1] . ";\n\n");
-            }
-
-            $data_res = $conn->query("SELECT * FROM `$table`");
-            if ($data_res && $data_res->num_rows > 0) {
-                fwrite($out, "-- Dumping data for `$table`\n");
-                while ($row = $data_res->fetch_assoc()) {
-                    $cols = array_map(function($col) { return "`$col`"; }, array_keys($row));
-                    $vals = array_map(function($val) use ($conn) {
+            $data_res = $pdo->query("SELECT * FROM {$quotedTable}");
+            if ($data_res) {
+                $wroteHeader = false;
+                while ($row = $data_res->fetch(PDO::FETCH_ASSOC)) {
+                    if (!$wroteHeader) {
+                        fwrite($out, "-- Dumping data for {$quotedTable}\n");
+                        $wroteHeader = true;
+                    }
+                    $cols = array_map(fn($col) => '"' . str_replace('"', '""', $col) . '"', array_keys($row));
+                    $vals = array_map(function($val) use ($pdo) {
                         if (is_null($val)) return "NULL";
-                        return "'" . $conn->real_escape_string($val) . "'";
+                        if (is_bool($val)) return $val ? "TRUE" : "FALSE";
+                        return $pdo->quote((string)$val);
                     }, array_values($row));
 
-                    fwrite($out, "INSERT INTO `$table` (" . implode(', ', $cols) . ") VALUES (" . implode(', ', $vals) . ");\n");
+                    fwrite($out, "INSERT INTO {$quotedTable} (" . implode(', ', $cols) . ") VALUES (" . implode(', ', $vals) . ");\n");
                 }
-                fwrite($out, "\n");
+                if ($wroteHeader) fwrite($out, "\n");
             }
         }
 
-        fwrite($out, "SET FOREIGN_KEY_CHECKS=1;\n");
+        fwrite($out, "COMMIT;\n");
         fclose($out);
         exit();
     }
@@ -771,27 +678,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         header('Content-Type: application/json');
         
         $params = [];
-        $types = "";
         $brgy_filter = "";
         
         $city_limits = " AND (latitude BETWEEN 14.2600 AND 14.3750 AND longitude BETWEEN 120.9100 AND 121.0100) ";
         
         if ($role === 'admin' || $role === 'barangay_admin') {
             $brgy_filter = " AND (barangay = ? OR LOWER(TRIM(barangay)) = LOWER(?)) ";
-            $types .= "ss";
             $params[] = $admin_brgy;
             $params[] = $admin_brgy;
         }
         
-        $query = "SELECT id, incident_type, barangay, latitude, longitude, accuracy_meters, backup_requested FROM incidents WHERE status NOT IN ('archived', 'resolved', 'rejected') $brgy_filter $city_limits ORDER BY CASE severity WHEN 'Critical' THEN 1 WHEN 'Major' THEN 2 WHEN 'Minor' THEN 3 WHEN 'Info' THEN 4 ELSE 5 END ASC, created_at DESC";
-        $stmt = $conn->prepare($query);
-        if (!empty($params)) { $stmt->bind_param($types, ...$params); }
-        $stmt->execute();
-        $res = $stmt->get_result();
-        
-        $incidents = [];
-        if ($res) { while ($row = $res->fetch_assoc()) { $incidents[] = $row; } }
-        $stmt->close();
+        $query = "SELECT id, incident_type, barangay, latitude, longitude, accuracy_meters, backup_requested FROM incidents WHERE lower(status) NOT IN ('archived', 'resolved', 'rejected') $brgy_filter $city_limits ORDER BY CASE severity WHEN 'Critical' THEN 1 WHEN 'Major' THEN 2 WHEN 'Minor' THEN 3 WHEN 'Info' THEN 4 ELSE 5 END ASC, created_at DESC";
+        $stmt = $pdo->prepare($query);
+        $stmt->execute($params);
+        $incidents = $stmt->fetchAll();
         echo json_encode($incidents);
         exit();
     }
@@ -799,16 +699,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
     // =========================================================================================
     // MASTER SYNC COMPILER & SSE STREAM
     // =========================================================================================
-    function compileMasterSync(mysqli $conn, string $role, string $admin_brgy, string $target_brgy, string $type, string $escalation = 'escalated'): array {
+    function compileMasterSync(PDO $pdo, string $role, string $admin_brgy, string $target_brgy, string $type, string $escalation = 'escalated'): array {
         if (!function_exists('getStrictBarangay')) {
-            function getStrictBarangay($lat, $lng, $fallbackText = '') {
-                global $conn;
-                return resolveBarangaySector($conn, (float)$lat, (float)$lng, $fallbackText ?: 'Unassigned Sector');
+            function getStrictBarangay(float|int|string $lat, float|int|string $lng, string $fallbackText = ''): string {
+                global $pdo;
+                return resolveBarangaySector($pdo, (float)$lat, (float)$lng, $fallbackText ?: 'Unassigned Sector');
             }
         }
 
         if (!function_exists('getDistanceMeters')) {
-            function getDistanceMeters($lat1, $lon1, $lat2, $lon2) {
+            function getDistanceMeters(float $lat1, float $lon1, float $lat2, float $lon2): float {
                 $earth_radius = 6371000; 
                 $dLat = deg2rad($lat2 - $lat1);
                 $dLon = deg2rad($lon2 - $lon1);
@@ -818,29 +718,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         }
 
         $response = ['kpi' => [], 'kpi_details' => [], 'map' => [], 'evac_centers' => [], 'table' => ''];
-        $params = []; $types = "";
-        $evac_params = []; $evac_types = "";
+        $params = [];
+        $evac_params = [];
         $brgy_filter = "";
         $evac_brgy_filter = ""; 
         $type_clause = "";
         $escalation_clause = "";
-        if ($role === 'superadmin') {
-            $escalation_clause = " AND (
-                (i.backup_requested = 1 AND (i.backup_target = 'superadmin' OR i.backup_target IS NULL OR i.backup_target = ''))
-                OR i.backup_status = 'escalated_superadmin'
-                OR (i.assigned_to LIKE '%[City Backup:%')
-            ) ";
-        }
-
-        if ($type !== 'all' && !empty($type)) {
-            $type_clause = " AND i.incident_type LIKE ? ";
-            $types .= "s"; $params[] = "%" . $type . "%";
-        }
-
-        $type_clause .= " AND (i.latitude BETWEEN 12.0000 AND 21.2000 AND i.longitude BETWEEN 119.5000 AND 124.5000) ";
-
         $target = '';
-        $escalation_clause = "";
 
         if ($role === 'superadmin') {
             // Superadmin views city-wide unless a specific barangay was selected in the dropdown
@@ -867,57 +751,54 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         if (!empty($target)) {
             $brgy_filter = " AND (i.barangay = ? OR LOWER(TRIM(i.barangay)) = LOWER(?)) ";
             $evac_brgy_filter = " AND (barangay = ? OR LOWER(TRIM(barangay)) = LOWER(?)) ";
-            $types .= "ss"; $params[] = $target; $params[] = $target;
-            $evac_types .= "ss"; $evac_params[] = $target; $evac_params[] = $target;
+            $params[] = $target; $params[] = $target;
+            $evac_params[] = $target; $evac_params[] = $target;
         }
 
         if ($type !== 'all' && !empty($type)) {
-            $type_clause = " AND i.incident_type LIKE ? ";
-            $types .= "s"; $params[] = "%" . $type . "%";
+            $type_clause = " AND i.incident_type ILIKE ? ";
+            $params[] = "%" . $type . "%";
         }
 
         $type_clause .= " AND (i.latitude BETWEEN 12.0000 AND 21.2000 AND i.longitude BETWEEN 119.5000 AND 124.5000) ";
 
         if (!function_exists('executeSyncQuery')) {
-            function executeSyncQuery($conn, $sql, $types, $params) {
-                $stmt = $conn->prepare($sql);
-                if (!empty($params)) { $stmt->bind_param($types, ...$params); }
-                $stmt->execute();
-                $res = $stmt->get_result();
-                $stmt->close();
-                return $res;
+            function executeSyncQuery(PDO $pdo, string $sql, array $params): PDOStatement {
+                $stmt = $pdo->prepare($sql);
+                $stmt->execute($params);
+                return $stmt;
             }
         }
 
         // KPIs
-        $res1 = executeSyncQuery($conn, "SELECT COUNT(*) as c FROM incidents i WHERE i.status NOT IN ('archived', 'rejected') $brgy_filter $type_clause $escalation_clause", $types, $params);
-        $response['kpi']['active'] = $res1 ? (int)$res1->fetch_assoc()['c'] : 0;
+        $res1 = executeSyncQuery($pdo, "SELECT COUNT(*) FROM incidents i WHERE lower(i.status) NOT IN ('archived', 'rejected') $brgy_filter $type_clause $escalation_clause", $params);
+        $response['kpi']['active'] = (int)$res1->fetchColumn();
 
-        $res2 = executeSyncQuery($conn, "SELECT COUNT(*) as c FROM response_teams rt JOIN incidents i ON rt.current_incident_id = i.id WHERE rt.current_incident_id IS NOT NULL AND rt.current_incident_id > 0 $brgy_filter $type_clause $escalation_clause", $types, $params);
-        $response['kpi']['deployed'] = $res2 ? (int)$res2->fetch_assoc()['c'] : 0;
+        $res2 = executeSyncQuery($pdo, "SELECT COUNT(*) FROM response_teams rt JOIN incidents i ON rt.current_incident_id = i.id WHERE rt.current_incident_id IS NOT NULL AND rt.current_incident_id > 0 $brgy_filter $type_clause $escalation_clause", $params);
+        $response['kpi']['deployed'] = (int)$res2->fetchColumn();
 
-        $res3 = executeSyncQuery($conn, "SELECT SUM(current_occupants) as total FROM evacuation_centers WHERE 1=1 $evac_brgy_filter", $evac_types, $evac_params);
-        $response['kpi']['evacuees'] = $res3 ? (int)($res3->fetch_assoc()['total'] ?? 0) : 0;
+        $res3 = executeSyncQuery($pdo, "SELECT SUM(current_occupants) FROM evacuation_centers WHERE 1=1 $evac_brgy_filter", $evac_params);
+        $response['kpi']['evacuees'] = (int)($res3->fetchColumn() ?? 0);
 
         $act_details = [];
-        $r1 = executeSyncQuery($conn, "SELECT incident_type, barangay FROM incidents i WHERE i.status NOT IN ('archived', 'rejected') $brgy_filter $type_clause $escalation_clause ORDER BY CASE i.severity WHEN 'Critical' THEN 1 WHEN 'Major' THEN 2 WHEN 'Minor' THEN 3 WHEN 'Info' THEN 4 ELSE 5 END ASC, i.created_at DESC LIMIT 10", $types, $params);
-        if ($r1) { while($row = $r1->fetch_assoc()) { $act_details[] = "<b>{$row['incident_type']}</b> • {$row['barangay']}"; } }
+        $r1 = executeSyncQuery($pdo, "SELECT incident_type, barangay FROM incidents i WHERE lower(i.status) NOT IN ('archived', 'rejected') $brgy_filter $type_clause $escalation_clause ORDER BY CASE i.severity WHEN 'Critical' THEN 1 WHEN 'Major' THEN 2 WHEN 'Minor' THEN 3 WHEN 'Info' THEN 4 ELSE 5 END ASC, i.created_at DESC LIMIT 10", $params);
+        while ($row = $r1->fetch()) { $act_details[] = "<b>{$row['incident_type']}</b> • {$row['barangay']}"; }
 
         $dep_details = [];
-        $r2 = executeSyncQuery($conn, "SELECT rt.team_name, i.barangay FROM response_teams rt JOIN incidents i ON rt.current_incident_id = i.id WHERE rt.current_incident_id IS NOT NULL AND rt.current_incident_id > 0 $brgy_filter $type_clause $escalation_clause", $types, $params);
-        if ($r2) { while($row = $r2->fetch_assoc()) { $dep_details[] = "<b>{$row['team_name']}</b> • {$row['barangay']}"; } }
+        $r2 = executeSyncQuery($pdo, "SELECT rt.team_name, i.barangay FROM response_teams rt JOIN incidents i ON rt.current_incident_id = i.id WHERE rt.current_incident_id IS NOT NULL AND rt.current_incident_id > 0 $brgy_filter $type_clause $escalation_clause", $params);
+        while ($row = $r2->fetch()) { $dep_details[] = "<b>{$row['team_name']}</b> • {$row['barangay']}"; }
 
         $evac_details = [];
-        $r3 = executeSyncQuery($conn, "SELECT name, current_occupants FROM evacuation_centers WHERE current_occupants > 0 $evac_brgy_filter", $evac_types, $evac_params);
-        if ($r3) { while($row = $r3->fetch_assoc()) { $evac_details[] = "<b>{$row['current_occupants']} Pax</b> • {$row['name']}"; } }
+        $r3 = executeSyncQuery($pdo, "SELECT name, current_occupants FROM evacuation_centers WHERE current_occupants > 0 $evac_brgy_filter", $evac_params);
+        while ($row = $r3->fetch()) { $evac_details[] = "<b>{$row['current_occupants']} Pax</b> • {$row['name']}"; }
 
         $response['kpi_details'] = ['active' => $act_details, 'deployed' => $dep_details, 'evacuees' => $evac_details];
 
-        $resMap = executeSyncQuery($conn, "SELECT id, incident_type, barangay, latitude, longitude, accuracy_meters, status, severity, backup_requested FROM incidents i WHERE i.status NOT IN ('archived', 'rejected') $brgy_filter $type_clause $escalation_clause", $types, $params);
-        if ($resMap) { while ($row = $resMap->fetch_assoc()) { $response['map'][] = $row; } }
+        $resMap = executeSyncQuery($pdo, "SELECT id, incident_type, barangay, latitude, longitude, accuracy_meters, status, severity, backup_requested FROM incidents i WHERE lower(i.status) NOT IN ('archived', 'rejected') $brgy_filter $type_clause $escalation_clause", $params);
+        $response['map'] = $resMap->fetchAll();
 
-        $resEvac = executeSyncQuery($conn, "SELECT id, name, barangay, latitude, longitude, capacity, current_occupants, status FROM evacuation_centers WHERE 1=1 $evac_brgy_filter", $evac_types, $evac_params);
-        if ($resEvac) { while ($row = $resEvac->fetch_assoc()) { $response['evac_centers'][] = $row; } }
+        $resEvac = executeSyncQuery($pdo, "SELECT id, name, barangay, latitude, longitude, capacity, current_occupants, status FROM evacuation_centers WHERE 1=1 $evac_brgy_filter", $evac_params);
+        $response['evac_centers'] = $resEvac->fetchAll();
 
         // Triage Table Data
         $query = "SELECT i.*, i.backup_requested, i.is_verified, i.verified_by, u.username, u.first_name, u.last_name, u.barangay as reporter_home,
@@ -926,16 +807,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                          (SELECT log_message FROM incident_logs WHERE incident_id = i.id ORDER BY created_at ASC LIMIT 1) as user_logs
                   FROM incidents i 
                   LEFT JOIN users u ON i.reported_by = u.id 
-                  WHERE i.status NOT IN ('archived', 'rejected') $brgy_filter $type_clause $escalation_clause
+                  WHERE lower(i.status) NOT IN ('archived', 'rejected') $brgy_filter $type_clause $escalation_clause
                   ORDER BY CASE i.severity WHEN 'Critical' THEN 1 WHEN 'Major' THEN 2 WHEN 'Minor' THEN 3 WHEN 'Info' THEN 4 ELSE 5 END ASC, i.created_at DESC LIMIT 50";
 
-        $resTab = executeSyncQuery($conn, $query, $types, $params);
+        $resTab = executeSyncQuery($pdo, $query, $params);
+        $tabRows = $resTab->fetchAll();
         $html = "";
 
-        if ($resTab && $resTab->num_rows > 0) {
+        if (!empty($tabRows)) {
             $clustered_data = [];
 
-            while ($inc = $resTab->fetch_assoc()) {
+            foreach ($tabRows as $inc) {
                 $raw_brgy = trim((string)($inc['barangay'] ?? ''));
                 $fallback_brgy = !empty($raw_brgy) ? $raw_brgy : ($inc['reporter_home'] ?? 'Unknown Location');
                 $resolved_brgy = getStrictBarangay($inc['latitude'], $inc['longitude'], $fallback_brgy);
@@ -962,7 +844,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                 }
             }
 
-            $renderRow = function($inc, $role, $extraClass, $extraStyle, $targetIds = null, $isParent = false, $duplicateCount = 0, $clusterKey = '') use ($conn, $admin_brgy) {
+            $renderRow = function($inc, $role, $extraClass, $extraStyle, $targetIds = null, $isParent = false, $duplicateCount = 0, $clusterKey = '') use ($pdo, $admin_brgy) {
                 $status = $inc['status'] ?? 'active';
                 $coords = $inc['latitude'] . ", " . $inc['longitude'];
                 $exact_time = date('h:i A', strtotime($inc['created_at']));
@@ -1105,18 +987,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                         } else {
                         // Count with the same rule as get_available_teams: the admin's own sector, exact match
                         $count_brgy = trim((string)$admin_brgy) !== '' ? trim($admin_brgy) : trim($inc['barangay'] ?? '');
-                        $check_avail = $conn->prepare("
-                            SELECT COUNT(*) as avail_count 
+                        $check_avail = $pdo->prepare("
+                            SELECT COUNT(*) 
                             FROM response_teams 
                             WHERE LOWER(TRIM(status)) IN ('operational', 'on duty')
                             AND (current_incident_id IS NULL OR current_incident_id = 0)
                             AND LOWER(TRIM(assigned_barangay)) = LOWER(?)
                         ");
-                        $check_avail->bind_param("s", $count_brgy);
-                        $check_avail->execute();
-                        $avail_res = $check_avail->get_result()->fetch_assoc();
-                        $avail_units = (int)($avail_res['avail_count'] ?? 0);
-                        $check_avail->close();
+                        $check_avail->execute([$count_brgy]);
+                        $avail_units = (int)$check_avail->fetchColumn();
 
                         $badge_html = "<span class='badge' style='background: #f57c00; font-size: 0.7rem; padding: 4px 8px;'>⚠️ LOCAL BACKUP</span>";
                         $desc_html = "<span style='color: #bbb;'>Local backup active. <b style='color:#fff;'>($avail_units available)</b></span>";
@@ -1194,7 +1073,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         $target_brgy = $_GET['brgy'] ?? '';
         $type        = $_GET['type'] ?? 'all';
         $escalation  = $_GET['escalation'] ?? 'escalated';
-        echo json_encode(compileMasterSync($conn, $role, $admin_brgy, $target_brgy, $type, $escalation));
+        echo json_encode(compileMasterSync($pdo, $role, $admin_brgy, $target_brgy, $type, $escalation));
         exit();
     }
 
@@ -1215,7 +1094,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         $escalation  = $_GET['escalation'] ?? 'escalated';
 
         while (!connection_aborted()) {
-            $payload = compileMasterSync($conn, $role, $admin_brgy, $target_brgy, $type, $escalation);
+            $payload = compileMasterSync($pdo, $role, $admin_brgy, $target_brgy, $type, $escalation);
             echo "data: " . json_encode($payload) . "\n\n";
 
             while (ob_get_level() > 0) {
@@ -1237,7 +1116,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         header('Content-Type: application/json');
         
         $params = [];
-        $types = "";
         $team_brgy_filter = "";
 
         // Determine the authoritative barangay for this session
@@ -1245,15 +1123,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         
         // If session barangay is missing, fetch directly from DB using user_id
         if (empty($target_brgy) && !empty($user_id)) {
-            $u_stmt = $conn->prepare("SELECT barangay FROM users WHERE id = ?");
-            if ($u_stmt) {
-                $u_stmt->bind_param("i", $user_id);
-                $u_stmt->execute();
-                $u_row = $u_stmt->get_result()->fetch_assoc();
-                $target_brgy = trim($u_row['barangay'] ?? '');
-                $u_stmt->close();
-                $_SESSION['barangay'] = $target_brgy;
-            }
+            $u_stmt = $pdo->prepare("SELECT barangay FROM users WHERE id = ?");
+            $u_stmt->execute([$user_id]);
+            $u_row = $u_stmt->fetch();
+            $target_brgy = trim($u_row['barangay'] ?? '');
+            $_SESSION['barangay'] = $target_brgy;
         }
 
         // Superadmin: sees all units (including City-Wide NULL units)
@@ -1263,7 +1137,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                 $team_brgy_filter = " AND (
                     LOWER(TRIM(assigned_barangay)) = LOWER(?)
                 )";
-                $types .= "s";
                 $params[] = $target_brgy;
             } else {
                 // If the admin has no barangay set, return NO teams to prevent leaking other barangays
@@ -1277,37 +1150,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                   WHERE LOWER(TRIM(status)) IN ('operational','on duty')
                     AND (current_incident_id IS NULL OR current_incident_id = 0) " . $team_brgy_filter;
                   
-        $stmt = $conn->prepare($query);
-        if (!empty($params)) { 
-            $stmt->bind_param($types, ...$params); 
-        }
-        $stmt->execute();
-        $res = $stmt->get_result();
+        $stmt = $pdo->prepare($query);
+        $stmt->execute($params);
         
         $inc_type = strtolower($_GET['incident_type'] ?? '');
         $recommended_teams = [];
         $other_teams = [];
         
-        if ($res) { 
-            while ($row = $res->fetch_assoc()) { 
-                $t_type = strtolower($row['team_type']);
-                $is_rec = false;
+        while ($row = $stmt->fetch()) { 
+            $t_type = strtolower($row['team_type']);
+            $is_rec = false;
 
-                if (strpos($inc_type, 'fire') !== false && strpos($t_type, 'fire') !== false) $is_rec = true;
-                if (strpos($inc_type, 'medical') !== false && (strpos($t_type, 'medic') !== false || strpos($t_type, 'ambulance') !== false || strpos($t_type, 'rescue') !== false)) $is_rec = true;
-                if (strpos($inc_type, 'rescue') !== false && strpos($t_type, 'rescue') !== false) $is_rec = true;
-                if (strpos($inc_type, 'crime') !== false && strpos($t_type, 'police') !== false) $is_rec = true;
+            if (strpos($inc_type, 'fire') !== false && strpos($t_type, 'fire') !== false) $is_rec = true;
+            if (strpos($inc_type, 'medical') !== false && (strpos($t_type, 'medic') !== false || strpos($t_type, 'ambulance') !== false || strpos($t_type, 'rescue') !== false)) $is_rec = true;
+            if (strpos($inc_type, 'rescue') !== false && strpos($t_type, 'rescue') !== false) $is_rec = true;
+            if (strpos($inc_type, 'crime') !== false && strpos($t_type, 'police') !== false) $is_rec = true;
 
-                $row['is_recommended'] = $is_rec;
+            $row['is_recommended'] = $is_rec;
 
-                if ($is_rec) {
-                    $recommended_teams[] = $row;
-                } else {
-                    $other_teams[] = $row;
-                }
-            } 
+            if ($is_rec) {
+                $recommended_teams[] = $row;
+            } else {
+                $other_teams[] = $row;
+            }
         }
-        $stmt->close();
         echo json_encode(array_merge($recommended_teams, $other_teams));
         exit();
     }
@@ -1320,17 +1186,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         $team_id = (int)($_GET['team_id'] ?? 0);
         $members = [];
         
-        $teamStmt = $conn->prepare("SELECT id, team_name, team_type, assigned_barangay FROM response_teams WHERE id = ?");
-        $teamStmt->bind_param("i", $team_id);
-        $teamStmt->execute();
-        $teamData = $teamStmt->get_result()->fetch_assoc();
-        $teamStmt->close();
+        $teamStmt = $pdo->prepare("SELECT id, team_name, team_type, assigned_barangay FROM response_teams WHERE id = ?");
+        $teamStmt->execute([$team_id]);
+        $teamData = $teamStmt->fetch();
 
         if ($teamData) {
             $team_name = trim($teamData['team_name']);
             $assigned_brgy = trim($teamData['assigned_barangay'] ?? '');
 
-            $stmt = $conn->prepare("
+            $stmt = $pdo->prepare("
                 SELECT 
                     u.id, 
                     u.first_name, 
@@ -1349,15 +1213,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                 ORDER BY u.is_online DESC, u.first_name ASC
             ");
 
-            if ($stmt) {
-                $stmt->bind_param("sss", $team_name, $assigned_brgy, $assigned_brgy);
-                $stmt->execute();
-                $res = $stmt->get_result();
-                while ($row = $res->fetch_assoc()) {
-                    $row['name'] = trim(($row['first_name'] ?? '') . ' ' . ($row['last_name'] ?? '')) ?: $row['username'];
-                    $members[] = $row;
-                }
-                $stmt->close();
+            $stmt->execute([$team_name, $assigned_brgy, $assigned_brgy]);
+            while ($row = $stmt->fetch()) {
+                $row['name'] = trim(($row['first_name'] ?? '') . ' ' . ($row['last_name'] ?? '')) ?: $row['username'];
+                $members[] = $row;
             }
         }
         
@@ -1369,8 +1228,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         requireRole($ADMIN_TIER_ROLES, $role);
         ob_end_clean();
         header('Content-Type: application/json');
-        $res = $conn->query("SELECT COUNT(*) as c FROM incidents WHERE status NOT IN ('archived', 'rejected') AND (latitude BETWEEN 12.0000 AND 21.2000 AND longitude BETWEEN 119.5000 AND 124.5000)");
-        echo json_encode(['count' => $res->fetch_assoc()['c'] ?? 0]);
+        $count = (int)$pdo->query("SELECT COUNT(*) FROM incidents WHERE lower(status) NOT IN ('archived', 'rejected') AND (latitude BETWEEN 12.0000 AND 21.2000 AND longitude BETWEEN 119.5000 AND 124.5000)")->fetchColumn();
+        echo json_encode(['count' => $count]);
         exit();
     }
 }
@@ -1391,31 +1250,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit();
         }
 
-        $checkStmt = $conn->prepare("SELECT current_incident_id, status FROM response_teams WHERE id = ?");
-        $checkStmt->bind_param("i", $team_id);
-        $checkStmt->execute();
-        $team = $checkStmt->get_result()->fetch_assoc();
-        $checkStmt->close();
+        $checkStmt = $pdo->prepare("SELECT current_incident_id, status FROM response_teams WHERE id = ?");
+        $checkStmt->execute([$team_id]);
+        $team = $checkStmt->fetch();
 
         if (!$team) {
             echo json_encode(['success' => false, 'message' => 'Unit not found.']);
             exit();
         }
 
-        if (!empty($team['current_incident_id']) || $team['status'] === 'deployed' || $team['status'] === 'on-scene') {
+        $teamStatus = strtolower(trim($team['status'] ?? ''));
+        if (!empty($team['current_incident_id']) || $teamStatus === 'deployed' || $teamStatus === 'on-scene') {
             echo json_encode(['success' => false, 'message' => 'Cannot delete an active or deployed unit. Recall unit first.']);
             exit();
         }
 
-        $delStmt = $conn->prepare("DELETE FROM response_teams WHERE id = ?");
-        $delStmt->bind_param("i", $team_id);
-        if ($delStmt->execute()) {
-            $delStmt->close();
+        try {
+            $delStmt = $pdo->prepare("DELETE FROM response_teams WHERE id = ?");
+            $delStmt->execute([$team_id]);
             echo json_encode(['success' => true]);
-        } else {
-            $err = $delStmt->error;
-            $delStmt->close();
-            echo json_encode(['success' => false, 'message' => $err]);
+        } catch (Throwable $e) {
+            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
         }
         exit();
     }
@@ -1425,23 +1280,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $title = trim($_POST['title'] ?? '');
         $content = trim($_POST['content'] ?? '');
         if ($id > 0) {
-            $stmt = $conn->prepare("UPDATE disaster_guidelines SET title=?, content=? WHERE id=?");
-            $stmt->bind_param("ssi", $title, $content, $id);
+            $stmt = $pdo->prepare("UPDATE disaster_guidelines SET title=?, content=? WHERE id=?");
+            $stmt->execute([$title, $content, $id]);
         } else {
-            $stmt = $conn->prepare("INSERT INTO disaster_guidelines (title, content) VALUES (?, ?)");
-            $stmt->bind_param("ss", $title, $content);
+            $stmt = $pdo->prepare("INSERT INTO disaster_guidelines (title, content) VALUES (?, ?)");
+            $stmt->execute([$title, $content]);
         }
-        if ($stmt->execute()) { ob_end_clean(); echo "success"; }
-        $stmt->close(); exit();
+        ob_end_clean(); echo "success";
+        exit();
     }
 
     if ($action === 'delete_guideline') {
         requireRole(['superadmin'], $role);
         $id = (int)$_POST['id'];
-        $stmt = $conn->prepare("DELETE FROM disaster_guidelines WHERE id=?");
-        $stmt->bind_param("i", $id);
-        if ($stmt->execute()) { ob_end_clean(); echo "success"; }
-        $stmt->close(); exit();
+        $stmt = $pdo->prepare("DELETE FROM disaster_guidelines WHERE id=?");
+        $stmt->execute([$id]);
+        ob_end_clean(); echo "success";
+        exit();
     }
 
     // --- EMERGENCY TYPES ---
@@ -1454,28 +1309,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $icon      = trim($_POST['icon'] ?? 'bx-error');
         $incidents = trim($_POST['incidents'] ?? '');
 
-        if ($id > 0) {
-            $stmt = $conn->prepare("UPDATE emergency_types SET name=?, icon=?, incidents=? WHERE id=?");
-            $stmt->bind_param("sssi", $name, $icon, $incidents, $id);
-        } else {
-            $stmt = $conn->prepare("INSERT INTO emergency_types (name, icon, incidents) VALUES (?, ?, ?)");
-            $stmt->bind_param("sss", $name, $icon, $incidents);
-        }
+        try {
+            if ($id > 0) {
+                $stmt = $pdo->prepare("UPDATE emergency_types SET name=?, icon=?, incidents=? WHERE id=?");
+                $stmt->execute([$name, $icon, $incidents, $id]);
+                $typeId = $id;
+            } else {
+                $stmt = $pdo->prepare("INSERT INTO emergency_types (name, icon, incidents) VALUES (?, ?, ?) RETURNING id");
+                $stmt->execute([$name, $icon, $incidents]);
+                $typeId = (int)$stmt->fetchColumn();
+            }
 
-        if ($stmt->execute()) {
-            $typeId = $id > 0 ? $id : (int)$conn->insert_id;
-            $stmt->close();
             try {
-                triageEnsureSchema($conn);
-                syncEmergencyIncidents($conn, $typeId, $incidents);
+                triageEnsureSchema($pdo);
+                syncEmergencyIncidents($pdo, $typeId, $incidents);
             } catch (Throwable $e) {
                 error_log('[triage sync] ' . $e->getMessage());
             }
             echo "success";
-        } else {
-            $err = $stmt->error;
-            $stmt->close();
-            echo "Database Error: " . $err;
+        } catch (Throwable $e) {
+            echo "Database Error: " . $e->getMessage();
         }
         exit();
     }
@@ -1483,10 +1336,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($action === 'delete_emergency_type') {
         requireRole(['superadmin'], $role);
         $id = (int)$_POST['id'];
-        $stmt = $conn->prepare("DELETE FROM emergency_types WHERE id=?");
-        $stmt->bind_param("i", $id);
-        if ($stmt->execute()) { ob_end_clean(); echo "success"; }
-        $stmt->close(); exit();
+        $stmt = $pdo->prepare("DELETE FROM emergency_types WHERE id=?");
+        $stmt->execute([$id]);
+        ob_end_clean(); echo "success";
+        exit();
     }
     if ($action === 'recall_team' || $action === 'cancel_dispatch') {
         requireRole($ADMIN_TIER_ROLES, $role);
@@ -1499,24 +1352,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         // Return to operational
-        $stmt_rt = $conn->prepare("UPDATE response_teams SET status = 'operational', current_incident_id = NULL WHERE current_incident_id = ?");
-        $stmt_rt->bind_param("i", $incident_id);
-        $stmt_rt->execute();
-        $stmt_rt->close();
+        $stmt_rt = $pdo->prepare("UPDATE response_teams SET status = 'operational', current_incident_id = NULL WHERE current_incident_id = ?");
+        $stmt_rt->execute([$incident_id]);
 
-        $stmt_inc = $conn->prepare("UPDATE incidents SET status = 'active', assigned_to = NULL WHERE id = ?");
-        $stmt_inc->bind_param("i", $incident_id);
-        $stmt_inc->execute();
-        $stmt_inc->close();
+        $stmt_inc = $pdo->prepare("UPDATE incidents SET status = 'active', assigned_to = NULL WHERE id = ?");
+        $stmt_inc->execute([$incident_id]);
 
-        $admin_id = $_SESSION['user_id'] ?? 0;
+        $admin_id = (int)($_SESSION['user_id'] ?? 0);
         $log_msg = "Dispatched unit was recalled by admin.";
-        $stmt_log = $conn->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
-        if ($stmt_log) {
-            $stmt_log->bind_param("iis", $incident_id, $admin_id, $log_msg);
-            $stmt_log->execute();
-            $stmt_log->close();
-        }
+        $stmt_log = $pdo->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
+        $stmt_log->execute([$incident_id, $admin_id, $log_msg]);
 
         ob_end_clean();
         echo json_encode(['success' => true]);
@@ -1533,115 +1378,107 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit();
         }
 
-        // Superadmin updates city-wide; Barangay Admin updates only within their jurisdiction
-        if ($role === 'superadmin') {
-            $stmt = $conn->prepare("UPDATE evacuation_centers SET status = ?, last_updated = CURRENT_TIMESTAMP");
-            $stmt->bind_param("s", $status);
-        } else {
-            $target_brgy = trim($admin_brgy);
-            if (empty($target_brgy)) {
-                $target_brgy = trim($_SESSION['barangay'] ?? '');
-            }
-            if (strcasecmp($target_brgy, 'Burol Main') === 0) {
-                $target_brgy = 'Burol';
+        try {
+            // Superadmin updates city-wide; Barangay Admin updates only within their jurisdiction
+            if ($role === 'superadmin') {
+                $stmt = $pdo->prepare("UPDATE evacuation_centers SET status = ?, last_updated = CURRENT_TIMESTAMP");
+                $stmt->execute([$status]);
+            } else {
+                $target_brgy = trim($admin_brgy);
+                if (empty($target_brgy)) {
+                    $target_brgy = trim($_SESSION['barangay'] ?? '');
+                }
+                if (strcasecmp($target_brgy, 'Burol Main') === 0) {
+                    $target_brgy = 'Burol';
+                }
+
+                if (empty($target_brgy)) {
+                    echo json_encode(['success' => false, 'message' => 'No assigned barangay found for your administrator account.']);
+                    exit();
+                }
+
+                $stmt = $pdo->prepare("UPDATE evacuation_centers SET status = ?, last_updated = CURRENT_TIMESTAMP WHERE TRIM(barangay) = ? OR LOWER(TRIM(barangay)) = LOWER(?)");
+                $stmt->execute([$status, $target_brgy, $target_brgy]);
             }
 
-            if (empty($target_brgy)) {
-                echo json_encode(['success' => false, 'message' => 'No assigned barangay found for your administrator account.']);
-                exit();
-            }
-
-            $stmt = $conn->prepare("UPDATE evacuation_centers SET status = ?, last_updated = CURRENT_TIMESTAMP WHERE TRIM(barangay) = ? OR LOWER(TRIM(barangay)) = LOWER(?)");
-            $stmt->bind_param("sss", $status, $target_brgy, $target_brgy);
-        }
-
-        if ($stmt && $stmt->execute()) {
-            $affected = $stmt->affected_rows;
-            $stmt->close();
+            $affected = $stmt->rowCount();
             echo json_encode([
                 'success' => true, 
                 'message' => "Successfully marked all shelters as " . strtoupper($status) . " ($affected updated)."
             ]);
-        } else {
-            $err = $stmt ? $stmt->error : $conn->error;
-            if ($stmt) $stmt->close();
-            echo json_encode(['success' => false, 'message' => 'Database Error: ' . $err]);
+        } catch (Throwable $e) {
+            echo json_encode(['success' => false, 'message' => 'Database Error: ' . $e->getMessage()]);
         }
         exit();
     }
     if ($action === 'update_team_status') {
-    requireRole($ADMIN_TIER_ROLES, $role);
-    $id = (int)$_POST['id'];
-    $status = strtolower(trim($_POST['status']));
-    if ($status === 'available') { $status = 'operational'; }
+        requireRole($ADMIN_TIER_ROLES, $role);
+        $id = (int)$_POST['id'];
+        $status = strtolower(trim($_POST['status']));
+        if ($status === 'available') { $status = 'operational'; }
 
-    // Only allow statuses this endpoint is meant to set
-    if (!in_array($status, ['operational', 'on duty', 'maintenance'], true)) {
-        ob_end_clean(); echo "Invalid status."; exit();
-    }
+        // Only allow statuses this endpoint is meant to set
+        if (!in_array($status, ['operational', 'on duty', 'maintenance'], true)) {
+            ob_end_clean(); echo "Invalid status."; exit();
+        }
 
-    // Barangay admins can only change their own sector's units
-    if ($role === 'admin' || $role === 'barangay_admin') {
-        $g = $conn->prepare("SELECT id FROM response_teams WHERE id = ? AND LOWER(TRIM(assigned_barangay)) = LOWER(?)");
-        $g->bind_param("is", $id, $admin_brgy);
-        $g->execute();
-        $owned = $g->get_result()->fetch_assoc();
-        $g->close();
-        if (!$owned) { ob_end_clean(); echo "Permission denied."; exit(); }
-    }
+        // Barangay admins can only change their own sector's units
+        if ($role === 'admin' || $role === 'barangay_admin') {
+            $g = $pdo->prepare("SELECT id FROM response_teams WHERE id = ? AND LOWER(TRIM(assigned_barangay)) = LOWER(?)");
+            $g->execute([$id, $admin_brgy]);
+            if (!$g->fetch()) { ob_end_clean(); echo "Permission denied."; exit(); }
+        }
 
-    if ($status === 'operational') {
-        $stmt = $conn->prepare("UPDATE response_teams SET status = 'operational', current_incident_id = NULL WHERE id = ?");
-        $stmt->bind_param("i", $id);
-    } else {
-        $stmt = $conn->prepare("UPDATE response_teams SET status = ? WHERE id = ?");
-        $stmt->bind_param("si", $status, $id);
+        try {
+            if ($status === 'operational') {
+                $stmt = $pdo->prepare("UPDATE response_teams SET status = 'operational', current_incident_id = NULL WHERE id = ?");
+                $stmt->execute([$id]);
+            } else {
+                $stmt = $pdo->prepare("UPDATE response_teams SET status = ? WHERE id = ?");
+                $stmt->execute([$status, $id]);
+            }
+            ob_end_clean(); echo "success";
+        } catch (Throwable $e) {
+            ob_end_clean(); echo "error";
+        }
+        exit();
     }
-    if ($stmt->execute()) { ob_end_clean(); echo "success"; } else { ob_end_clean(); echo "error"; }
-    $stmt->close();
-    exit();
-}
 
     // In the add_team block:
-if ($action === 'add_team') {
-    requireRole($ADMIN_TIER_ROLES, $role);
-    while (ob_get_level() > 0) { ob_end_clean(); }
+    if ($action === 'add_team') {
+        requireRole($ADMIN_TIER_ROLES, $role);
+        while (ob_get_level() > 0) { ob_end_clean(); }
 
-    $name     = trim($_POST['team_name'] ?? '');
-    $type     = trim($_POST['team_type'] ?? '');
-    $raw_brgy = trim($_POST['assigned_barangay'] ?? '');
+        $name     = trim($_POST['team_name'] ?? '');
+        $type     = trim($_POST['team_type'] ?? '');
+        $raw_brgy = trim($_POST['assigned_barangay'] ?? '');
 
-    if (($role === 'admin' || $role === 'barangay_admin') && empty($raw_brgy)) {
-        $raw_brgy = trim($admin_brgy);
-    }
-    if (strcasecmp($raw_brgy, 'Burol Main') === 0) {
-        $raw_brgy = 'Burol';
-    }
-
-    $assigned_brgy = null;
-    if (!empty($raw_brgy) && strcasecmp($raw_brgy, 'city-wide') !== 0 && strcasecmp($raw_brgy, 'unassigned') !== 0) {
-        $b_chk = $conn->prepare("SELECT name FROM barangays WHERE name = ? LIMIT 1");
-        $b_chk->bind_param("s", $raw_brgy);
-        $b_chk->execute();
-        $b_res = $b_chk->get_result();
-        if ($b_row = $b_res->fetch_assoc()) {
-            $assigned_brgy = $b_row['name'];
+        if (($role === 'admin' || $role === 'barangay_admin') && empty($raw_brgy)) {
+            $raw_brgy = trim($admin_brgy);
         }
-        $b_chk->close();
-    }
+        if (strcasecmp($raw_brgy, 'Burol Main') === 0) {
+            $raw_brgy = 'Burol';
+        }
 
-    $unit_status = 'operational';
-    $stmt = $conn->prepare("INSERT INTO response_teams (team_name, team_type, assigned_barangay, status) VALUES (?, ?, ?, ?)");
-    $stmt->bind_param("ssss", $name, $type, $assigned_brgy, $unit_status);
+        $assigned_brgy = null;
+        if (!empty($raw_brgy) && strcasecmp($raw_brgy, 'city-wide') !== 0 && strcasecmp($raw_brgy, 'unassigned') !== 0) {
+            $b_chk = $pdo->prepare("SELECT name FROM barangays WHERE lower(name) = lower(?) LIMIT 1");
+            $b_chk->execute([$raw_brgy]);
+            if ($b_row = $b_chk->fetch()) {
+                $assigned_brgy = $b_row['name'];
+            }
+        }
 
-    if ($stmt->execute()) {
-        echo "success";
-    } else {
-        echo "Database Error: " . $stmt->error;
+        try {
+            $unit_status = 'operational';
+            $stmt = $pdo->prepare("INSERT INTO response_teams (team_name, team_type, assigned_barangay, status) VALUES (?, ?, ?, ?)");
+            $stmt->execute([$name, $type, $assigned_brgy, $unit_status]);
+            echo "success";
+        } catch (Throwable $e) {
+            echo "Database Error: " . $e->getMessage();
+        }
+        exit();
     }
-    $stmt->close();
-    exit();
-}
 
     if ($action === 'dismiss_broadcast') {
         while (ob_get_level() > 0) { ob_end_clean(); }
@@ -1651,78 +1488,64 @@ if ($action === 'add_team') {
         $uid  = (int)($_SESSION['user_id'] ?? 0);
 
         if ($b_id > 0 && $uid > 0) {
-            $chk = $conn->query("SHOW COLUMNS FROM user_profiles LIKE 'dismissed_broadcast_id'");
-            if ($chk && $chk->num_rows === 0) {
-                $conn->query("ALTER TABLE user_profiles ADD COLUMN dismissed_broadcast_id INT DEFAULT 0");
-            }
+            $pdo->exec("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS dismissed_broadcast_id INT DEFAULT 0");
 
-            $stmt = $conn->prepare("UPDATE user_profiles SET dismissed_broadcast_id = ? WHERE user_id = ?");
-            if ($stmt) {
-                $stmt->bind_param("ii", $b_id, $uid);
-                $stmt->execute();
-                $stmt->close();
-            }
+            $stmt = $pdo->prepare("UPDATE user_profiles SET dismissed_broadcast_id = ? WHERE user_id = ?");
+            $stmt->execute([$b_id, $uid]);
         }
         echo json_encode(['success' => true]);
         exit();
     }
 
     if (isset($_POST['action']) && $_POST['action'] === 'send_broadcast') {
-    requireRole($ADMIN_TIER_ROLES, $role);
-    while (ob_get_level() > 0) { ob_end_clean(); }
+        requireRole($ADMIN_TIER_ROLES, $role);
+        while (ob_get_level() > 0) { ob_end_clean(); }
 
-    $title    = trim($_POST['title'] ?? '');
-    $message  = trim($_POST['message'] ?? '');
-    $severity = trim($_POST['severity'] ?? 'info');
+        $title    = trim($_POST['title'] ?? '');
+        $message  = trim($_POST['message'] ?? '');
+        $severity = trim($_POST['severity'] ?? 'info');
 
-    // Superadmin can broadcast city-wide or choose a barangay; Barangay Admin is strictly locked to their sector
-    if ($role === 'superadmin') {
-        $target_brgy = trim($_POST['target_barangay'] ?? 'all');
-        if (empty($target_brgy) || strcasecmp($target_brgy, 'all') === 0) {
-            $target_brgy = null; // City-wide
-        }
-    } else {
-        $target_brgy = !empty($admin_brgy) ? $admin_brgy : ($_SESSION['barangay'] ?? null);
-    }
-
-    if (!empty($title) && !empty($message)) {
-        // Auto-add target_barangay column if not present
-        $chk_t = $conn->query("SHOW COLUMNS FROM broadcasts LIKE 'target_barangay'");
-        if ($chk_t && $chk_t->num_rows === 0) {
-            $conn->query("ALTER TABLE broadcasts ADD COLUMN target_barangay VARCHAR(100) NULL DEFAULT NULL");
-        }
-
-        $stmt = $conn->prepare("INSERT INTO broadcasts (title, message, severity, target_barangay, is_active) VALUES (?, ?, ?, ?, 1)");
-        $stmt->bind_param("ssss", $title, $message, $severity, $target_brgy);
-        
-        if ($stmt->execute()) {
-            $brgy_label = $target_brgy ? " [Brgy. {$target_brgy}]" : " [City-Wide]";
-            $broadcast_title = "🚨 [" . strtoupper($severity) . "]{$brgy_label} " . $title;
-            
-            broadcastToAllDevices($conn, $broadcast_title, $message, [
-                'type' => 'broadcast',
-                'severity' => $severity,
-                'target_barangay' => $target_brgy ?? 'all'
-            ], $target_brgy);
-
-            echo json_encode(['success' => true]);
+        // Superadmin can broadcast city-wide or choose a barangay; Barangay Admin is strictly locked to their sector
+        if ($role === 'superadmin') {
+            $target_brgy = trim($_POST['target_barangay'] ?? 'all');
+            if (empty($target_brgy) || strcasecmp($target_brgy, 'all') === 0) {
+                $target_brgy = null; // City-wide
+            }
         } else {
-            echo json_encode(['success' => false, 'message' => $stmt->error]);
+            $target_brgy = !empty($admin_brgy) ? $admin_brgy : ($_SESSION['barangay'] ?? null);
         }
-        $stmt->close();
-    } else {
-        echo json_encode(['success' => false, 'message' => 'Missing title or message']);
+
+        if (!empty($title) && !empty($message)) {
+            try {
+                $pdo->exec("ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS target_barangay VARCHAR(100) NULL DEFAULT NULL");
+
+                $stmt = $pdo->prepare("INSERT INTO broadcasts (title, message, severity, target_barangay, is_active) VALUES (?, ?, ?, ?, 1)");
+                $stmt->execute([$title, $message, $severity, $target_brgy]);
+
+                $brgy_label = $target_brgy ? " [Brgy. {$target_brgy}]" : " [City-Wide]";
+                $broadcast_title = "🚨 [" . strtoupper($severity) . "]{$brgy_label} " . $title;
+                
+                broadcastToAllDevices($pdo, $broadcast_title, $message, [
+                    'type' => 'broadcast',
+                    'severity' => $severity,
+                    'target_barangay' => $target_brgy ?? 'all'
+                ], $target_brgy);
+
+                echo json_encode(['success' => true]);
+            } catch (Throwable $e) {
+                echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            }
+        } else {
+            echo json_encode(['success' => false, 'message' => 'Missing title or message']);
+        }
+        exit();
     }
-    exit();
-}
 
     if ($action === 'verify_incident_single') {
         requireRole($ADMIN_TIER_ROLES, $role);
         $id = (int)$_POST['id']; 
-        $stmt = $conn->prepare("UPDATE incidents SET is_verified = 1, verified_by = ? WHERE id = ?"); 
-        $stmt->bind_param("si", $user_id, $id); 
-        $stmt->execute(); 
-        $stmt->close(); 
+        $stmt = $pdo->prepare("UPDATE incidents SET is_verified = 1, verified_by = ? WHERE id = ?"); 
+        $stmt->execute([(string)$user_id, $id]); 
         ob_end_clean(); echo "success"; exit();
     }
 
@@ -1743,7 +1566,7 @@ if ($action === 'add_team') {
         }
 
         // Clean and sanitize team IDs
-        $team_ids = array_filter(array_map('intval', $team_ids));
+        $team_ids = array_values(array_filter(array_map('intval', $team_ids)));
         if (empty($team_ids)) {
             echo json_encode(['success' => false, 'message' => 'Invalid team IDs provided.']);
             exit();
@@ -1752,30 +1575,24 @@ if ($action === 'add_team') {
         // 2. Strict Jurisdictional Geofence Guard (Barangay Admins cannot deploy external or City-Wide teams)
         if ($role === 'admin' || $role === 'barangay_admin') {
             $check_ph = implode(',', array_fill(0, count($team_ids), '?'));
-            $check_types = str_repeat('i', count($team_ids));
             $like_b = $admin_brgy;
 
-            $stmt_guard = $conn->prepare("
-                SELECT COUNT(*) as valid_count 
+            $stmt_guard = $pdo->prepare("
+                SELECT COUNT(*) 
                 FROM response_teams 
                 WHERE id IN ($check_ph) 
                   AND (TRIM(assigned_barangay) = ? OR LOWER(TRIM(assigned_barangay)) = LOWER(?))
             ");
+            $guard_params = array_merge($team_ids, [$admin_brgy, $like_b]);
+            $stmt_guard->execute($guard_params);
+            $valid_count = (int)$stmt_guard->fetchColumn();
 
-            if ($stmt_guard) {
-                $guard_params = array_merge($team_ids, [$admin_brgy, $like_b]);
-                $stmt_guard->bind_param($check_types . "ss", ...$guard_params);
-                $stmt_guard->execute();
-                $v_res = $stmt_guard->get_result()->fetch_assoc();
-                $stmt_guard->close();
-
-                if ((int)($v_res['valid_count'] ?? 0) !== count($team_ids)) {
-                    echo json_encode([
-                        'success' => false, 
-                        'message' => 'Permission denied: Cannot dispatch units outside your barangay jurisdiction.'
-                    ]);
-                    exit();
-                }
+            if ($valid_count !== count($team_ids)) {
+                echo json_encode([
+                    'success' => false, 
+                    'message' => 'Permission denied: Cannot dispatch units outside your barangay jurisdiction.'
+                ]);
+                exit();
             }
         }
 
@@ -1783,11 +1600,9 @@ if ($action === 'add_team') {
         $primary_id = $ids_array[0];
 
         // 3. Fetch existing assignment state
-        $stmt_chk = $conn->prepare("SELECT assigned_to, backup_requested, backup_target, status FROM incidents WHERE id = ?");
-        $stmt_chk->bind_param("i", $primary_id);
-        $stmt_chk->execute();
-        $curr = $stmt_chk->get_result()->fetch_assoc();
-        $stmt_chk->close();
+        $stmt_chk = $pdo->prepare("SELECT assigned_to, backup_requested, backup_target, status FROM incidents WHERE id = ?");
+        $stmt_chk->execute([$primary_id]);
+        $curr = $stmt_chk->fetch();
 
         if (!$curr) {
             echo json_encode(['success' => false, 'message' => 'Target incident not found.']);
@@ -1827,42 +1642,33 @@ if ($action === 'add_team') {
         }
 
         // 5. Execute transaction
-        $conn->begin_transaction();
+        $pdo->beginTransaction();
         try {
             // Update Incidents
-            $stmt_inc = $conn->prepare($upd_sql);
-            $stmt_inc->bind_param("s", $merged_teams);
-            $stmt_inc->execute();
-            $stmt_inc->close();
+            $stmt_inc = $pdo->prepare($upd_sql);
+            $stmt_inc->execute([$merged_teams]);
 
             // Update Response Teams to 'deployed'
-            $stmt_team = $conn->prepare("UPDATE response_teams SET current_incident_id = ?, status = 'deployed' WHERE id = ?");
+            $stmt_team = $pdo->prepare("UPDATE response_teams SET current_incident_id = ?, status = 'deployed' WHERE id = ?");
             foreach ($team_ids as $tid) {
-                $team_id = (int)$tid;
-                $stmt_team->bind_param("ii", $primary_id, $team_id);
-                $stmt_team->execute();
+                $stmt_team->execute([$primary_id, (int)$tid]);
             }
-            $stmt_team->close();
 
             // Audit Trail Log
             $admin_name = trim(($_SESSION['first_name'] ?? '') . ' ' . ($_SESSION['last_name'] ?? '')) ?: ($_SESSION['username'] ?? 'Dispatch Admin');
             $admin_label = ($role === 'superadmin') ? "CDRRMO Superadmin" : "Brgy. {$admin_brgy} Admin";
             $log_msg = "🚒 UNIT DISPATCH: {$admin_name} ({$admin_label}) deployed unit(s) [{$new_team_names}] to incident.";
 
-            $stmt_log = $conn->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
-            if ($stmt_log) {
-                $admin_id = (int)($_SESSION['user_id'] ?? 0);
-                foreach ($ids_array as $inc_id) {
-                    $stmt_log->bind_param("iis", $inc_id, $admin_id, $log_msg);
-                    $stmt_log->execute();
-                }
-                $stmt_log->close();
+            $stmt_log = $pdo->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
+            $admin_id = (int)($_SESSION['user_id'] ?? 0);
+            foreach ($ids_array as $inc_id) {
+                $stmt_log->execute([$inc_id, $admin_id, $log_msg]);
             }
 
-            $conn->commit();
+            $pdo->commit();
             echo json_encode(['success' => true, 'message' => 'Units successfully dispatched.']);
         } catch (Throwable $e) {
-            $conn->rollback();
+            $pdo->rollBack();
             echo json_encode(['success' => false, 'message' => 'Dispatch failed: ' . $e->getMessage()]);
         }
         exit();
@@ -1874,8 +1680,8 @@ if ($action === 'add_team') {
         $ids_array = array_filter(array_map('intval', explode(',', $ids_raw)));
         if (!empty($ids_array)) {
             $id_list = implode(',', $ids_array);
-            $conn->query("UPDATE incidents SET status = 'on-scene' WHERE id IN ($id_list)");
-            $conn->query("UPDATE response_teams SET status = 'on-scene' WHERE current_incident_id IN ($id_list)");
+            $pdo->exec("UPDATE incidents SET status = 'on-scene' WHERE id IN ($id_list)");
+            $pdo->exec("UPDATE response_teams SET status = 'on-scene' WHERE current_incident_id IN ($id_list)");
         }
         ob_end_clean(); echo "success"; exit();
     }
@@ -1886,8 +1692,8 @@ if ($action === 'add_team') {
         $ids_array = array_filter(array_map('intval', explode(',', $ids_raw)));
         if (!empty($ids_array)) {
             $id_list = implode(',', $ids_array);
-            $conn->query("UPDATE incidents SET status = 'archived' WHERE id IN ($id_list)");
-            $conn->query("UPDATE response_teams SET current_incident_id = NULL, status = 'operational' WHERE current_incident_id IN ($id_list)");
+            $pdo->exec("UPDATE incidents SET status = 'archived' WHERE id IN ($id_list)");
+            $pdo->exec("UPDATE response_teams SET current_incident_id = NULL, status = 'operational' WHERE current_incident_id IN ($id_list)");
         }
         ob_end_clean(); echo "success"; exit();
     }
@@ -1897,11 +1703,9 @@ if ($action === 'add_team') {
         $incident_id = (int)($_POST['incident_id'] ?? 0);
 
         if ($incident_id > 0) {
-            $stmt = $conn->prepare("SELECT assigned_to FROM incidents WHERE id = ?");
-            $stmt->bind_param("i", $incident_id);
-            $stmt->execute();
-            $inc = $stmt->get_result()->fetch_assoc();
-            $stmt->close();
+            $stmt = $pdo->prepare("SELECT assigned_to FROM incidents WHERE id = ?");
+            $stmt->execute([$incident_id]);
+            $inc = $stmt->fetch();
 
             if ($inc && !empty($inc['assigned_to'])) {
                 $assigned_str = $inc['assigned_to'];
@@ -1915,21 +1719,15 @@ if ($action === 'add_team') {
 
                     if (!empty($backup_team_names)) {
                         $placeholders = implode(',', array_fill(0, count($backup_team_names), '?'));
-                        $types = str_repeat('s', count($backup_team_names));
                         
                         $rt_sql = "UPDATE response_teams SET current_incident_id = NULL, status = 'operational' 
                                    WHERE current_incident_id = ? AND team_name IN ($placeholders)";
-                        $stmt_rt = $conn->prepare($rt_sql);
-                        $bind_params = array_merge([$incident_id], $backup_team_names);
-                        $stmt_rt->bind_param("i" . $types, ...$bind_params);
-                        $stmt_rt->execute();
-                        $stmt_rt->close();
+                        $stmt_rt = $pdo->prepare($rt_sql);
+                        $stmt_rt->execute(array_merge([$incident_id], $backup_team_names));
                     }
 
-                    $upd_stmt = $conn->prepare("UPDATE incidents SET assigned_to = ?, backup_requested = 1 WHERE id = ?");
-                    $upd_stmt->bind_param("si", $clean_assigned, $incident_id);
-                    $upd_stmt->execute();
-                    $upd_stmt->close();
+                    $upd_stmt = $pdo->prepare("UPDATE incidents SET assigned_to = ?, backup_requested = 1 WHERE id = ?");
+                    $upd_stmt->execute([$clean_assigned, $incident_id]);
                 }
             }
         }
@@ -1942,9 +1740,8 @@ if ($action === 'add_team') {
         requireRole($ADMIN_TIER_ROLES, $role);
         $incident_id = (int)$_POST['incident_id'];
         $message = $_POST['message'];
-        $stmt = $conn->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
-        $stmt->bind_param("iis", $incident_id, $user_id, $message);
-        $stmt->execute(); $stmt->close();
+        $stmt = $pdo->prepare("INSERT INTO incident_logs (incident_id, user_id, log_message) VALUES (?, ?, ?)");
+        $stmt->execute([$incident_id, $user_id, $message]);
         ob_end_clean(); echo "success"; exit();
     }
 
@@ -1963,29 +1760,25 @@ if ($action === 'add_team') {
         $current_pwd    = $_POST['current_password'] ?? '';
         $new_pwd        = $_POST['new_password'] ?? '';
 
-        $stmt = $conn->prepare("SELECT password, barangay FROM users WHERE id = ?");
-        $stmt->bind_param("i", $user_id);
-        $stmt->execute();
-        $user = $stmt->get_result()->fetch_assoc();
-        $stmt->close();
+        $stmt = $pdo->prepare("SELECT password, barangay FROM users WHERE id = ?");
+        $stmt->execute([$user_id]);
+        $user = $stmt->fetch();
 
         if (!$user || !password_verify($current_pwd, $user['password'])) {
             echo json_encode(['success' => false, 'message' => 'Incorrect current password!']);
             exit();
         }
 
-        $barangay = (!empty($barangay_raw)) ? $barangay_raw : ($user['barangay'] ?? null);
+        $barangay = ($role === 'superadmin' && !empty($barangay_raw)) ? $barangay_raw : ($user['barangay'] ?? null);
 
         if (!empty($new_pwd)) {
             $hashed_pwd = password_hash($new_pwd, PASSWORD_DEFAULT);
-            $stmt_u = $conn->prepare("UPDATE users SET first_name=?, last_name=?, barangay=?, department=?, password=? WHERE id=?");
-            $stmt_u->bind_param("sssssi", $first_name, $last_name, $barangay, $department, $hashed_pwd, $user_id);
+            $stmt_u = $pdo->prepare("UPDATE users SET first_name=?, last_name=?, barangay=?, department=?, password=? WHERE id=?");
+            $stmt_u->execute([$first_name, $last_name, $barangay, $department, $hashed_pwd, $user_id]);
         } else {
-            $stmt_u = $conn->prepare("UPDATE users SET first_name=?, last_name=?, barangay=?, department=? WHERE id=?");
-            $stmt_u->bind_param("ssssi", $first_name, $last_name, $barangay, $department, $user_id);
+            $stmt_u = $pdo->prepare("UPDATE users SET first_name=?, last_name=?, barangay=?, department=? WHERE id=?");
+            $stmt_u->execute([$first_name, $last_name, $barangay, $department, $user_id]);
         }
-        $stmt_u->execute();
-        $stmt_u->close();
 
         if (!empty($barangay)) { 
             $_SESSION['barangay'] = $barangay; 
@@ -1993,18 +1786,15 @@ if ($action === 'add_team') {
         $_SESSION['first_name'] = $first_name;
         $_SESSION['last_name']  = $last_name;
 
-        $chk_prof = $conn->query("SELECT user_id FROM user_profiles WHERE user_id = " . (int)$user_id);
-        if ($chk_prof && $chk_prof->num_rows === 0) {
-            $stmt_ins = $conn->prepare("INSERT INTO user_profiles (user_id, phone_number, position, radio_callsign) VALUES (?, ?, ?, ?)");
-            $stmt_ins->bind_param("isss", $user_id, $phone_number, $position, $radio_callsign);
-            $stmt_ins->execute();
-            $stmt_ins->close();
-        } else {
-            $stmt_p = $conn->prepare("UPDATE user_profiles SET phone_number=?, position=?, radio_callsign=? WHERE user_id=?");
-            $stmt_p->bind_param("sssi", $phone_number, $position, $radio_callsign, $user_id);
-            $stmt_p->execute();
-            $stmt_p->close();
-        }
+        $stmt_p = $pdo->prepare("
+            INSERT INTO user_profiles (user_id, phone_number, position, radio_callsign)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (user_id) DO UPDATE SET
+                phone_number = EXCLUDED.phone_number,
+                position = EXCLUDED.position,
+                radio_callsign = EXCLUDED.radio_callsign
+        ");
+        $stmt_p->execute([$user_id, $phone_number, $position, $radio_callsign]);
 
         if (isset($_FILES['profile_picture']) && $_FILES['profile_picture']['error'] === UPLOAD_ERR_OK) {
             $tmp_path = $_FILES['profile_picture']['tmp_name'];
@@ -2012,7 +1802,7 @@ if ($action === 'add_team') {
 
             $finfo = finfo_open(FILEINFO_MIME_TYPE);
             $mime  = finfo_file($finfo, $tmp_path);
-            finfo_close($finfo);
+            unset($finfo);
 
             $allowed_mimes = ['image/jpeg', 'image/pjpeg', 'image/png', 'image/webp', 'image/gif'];
             $ext = strtolower(pathinfo($orig_name, PATHINFO_EXTENSION));
@@ -2048,16 +1838,14 @@ if ($action === 'add_team') {
 
             $response  = curl_exec($ch);
             $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            curl_close($ch);
+            unset($ch);
 
             $json_res = json_decode($response, true);
             if ($http_code === 200 && !empty($json_res['secure_url'])) {
                 $cloud_photo_url = $json_res['secure_url'];
 
-                $stmt_img = $conn->prepare("UPDATE user_profiles SET profile_photo=? WHERE user_id=?");
-                $stmt_img->bind_param("si", $cloud_photo_url, $user_id);
-                $stmt_img->execute();
-                $stmt_img->close();
+                $stmt_img = $pdo->prepare("UPDATE user_profiles SET profile_photo=? WHERE user_id=?");
+                $stmt_img->execute([$cloud_photo_url, $user_id]);
 
                 $_SESSION['profile_photo'] = $cloud_photo_url;
             } else {
@@ -2077,17 +1865,15 @@ if ($action === 'add_team') {
         $target_uid  = !empty($user_id) ? (int)$user_id : (int)($_SESSION['user_id'] ?? $_SESSION['admin_id'] ?? 0);
 
         if ($target_uid > 0) {
-            $stmt = $conn->prepare("
+            $stmt = $pdo->prepare("
                 INSERT INTO user_profiles (user_id, theme, font_size, sound_alert) 
                 VALUES (?, ?, ?, ?)
-                ON DUPLICATE KEY UPDATE 
-                    theme = VALUES(theme), 
-                    font_size = VALUES(font_size), 
-                    sound_alert = VALUES(sound_alert)
+                ON CONFLICT (user_id) DO UPDATE SET 
+                    theme = EXCLUDED.theme, 
+                    font_size = EXCLUDED.font_size, 
+                    sound_alert = EXCLUDED.sound_alert
             ");
-            $stmt->bind_param("issi", $target_uid, $theme, $font_size, $sound_alert);
-            $stmt->execute();
-            $stmt->close();
+            $stmt->execute([$target_uid, $theme, $font_size, $sound_alert]);
 
             $_SESSION['theme'] = $theme;
             $_SESSION['font_size'] = $font_size;
@@ -2112,13 +1898,12 @@ if ($action === 'add_team') {
         }
         
         $occupants = 0; $status = 'closed';
-        $point_wkt = "POINT($lng $lat)";
-        $stmt = $conn->prepare("INSERT INTO evacuation_centers (name, barangay, latitude, longitude, capacity, current_occupants, status, facility_type, geo_point) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ST_PointFromText(?))");
-        if ($stmt) {
-            $stmt->bind_param("ssddiisss", $name, $barangay, $lat, $lng, $capacity, $occupants, $status, $facility_type, $point_wkt);
-            if ($stmt->execute()) { ob_end_clean(); echo "success"; }
-            else { ob_end_clean(); echo "Database Error: " . $stmt->error; }
-            $stmt->close();
+        try {
+            $stmt = $pdo->prepare("INSERT INTO evacuation_centers (name, barangay, latitude, longitude, capacity, current_occupants, status, facility_type, geo_point) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))");
+            $stmt->execute([$name, $barangay, $lat, $lng, $capacity, $occupants, $status, $facility_type, $lng, $lat]);
+            ob_end_clean(); echo "success";
+        } catch (Throwable $e) {
+            ob_end_clean(); echo "Database Error: " . $e->getMessage();
         }
         exit();
     }
@@ -2135,14 +1920,10 @@ if ($action === 'add_team') {
         // 1. Authoritative Barangay: Force the Barangay Admin's jurisdiction (cannot be spoofed)
         $target_brgy = trim($admin_brgy);
         if (empty($target_brgy) && !empty($user_id)) {
-            $u_stmt = $conn->prepare("SELECT barangay FROM users WHERE id = ?");
-            if ($u_stmt) {
-                $u_stmt->bind_param("i", $user_id);
-                $u_stmt->execute();
-                if ($u_row = $u_stmt->get_result()->fetch_assoc()) {
-                    $target_brgy = trim($u_row['barangay'] ?? '');
-                }
-                $u_stmt->close();
+            $u_stmt = $pdo->prepare("SELECT barangay FROM users WHERE id = ?");
+            $u_stmt->execute([$user_id]);
+            if ($u_row = $u_stmt->fetch()) {
+                $target_brgy = trim($u_row['barangay'] ?? '');
             }
         }
 
@@ -2159,33 +1940,28 @@ if ($action === 'add_team') {
         $facility_type = 'temporary';
         $occupants     = 0;
         $status        = 'closed';
-        $point_wkt     = "POINT($lng $lat)";
 
-        // Check if managed_by column exists in evacuation_centers
-        $chk_m = $conn->query("SHOW COLUMNS FROM evacuation_centers LIKE 'managed_by'");
-        if ($chk_m && $chk_m->num_rows > 0) {
-            $stmt = $conn->prepare("
-                INSERT INTO evacuation_centers 
-                    (managed_by, name, barangay, latitude, longitude, capacity, current_occupants, status, facility_type, geo_point) 
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ST_PointFromText(?))
-            ");
-            $stmt->bind_param("issddiisss", $user_id, $name, $target_brgy, $lat, $lng, $capacity, $occupants, $status, $facility_type, $point_wkt);
-        } else {
-            $stmt = $conn->prepare("
-                INSERT INTO evacuation_centers 
-                    (name, barangay, latitude, longitude, capacity, current_occupants, status, facility_type, geo_point) 
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ST_PointFromText(?))
-            ");
-            $stmt->bind_param("ssddiisss", $name, $target_brgy, $lat, $lng, $capacity, $occupants, $status, $facility_type, $point_wkt);
-        }
-
-        if ($stmt && $stmt->execute()) {
-            $stmt->close();
+        try {
+            // Check if managed_by column exists in evacuation_centers
+            $chk_m = $pdo->query("SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'evacuation_centers' AND column_name = 'managed_by'");
+            if ($chk_m && $chk_m->fetchColumn()) {
+                $stmt = $pdo->prepare("
+                    INSERT INTO evacuation_centers 
+                        (managed_by, name, barangay, latitude, longitude, capacity, current_occupants, status, facility_type, geo_point) 
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+                ");
+                $stmt->execute([$user_id, $name, $target_brgy, $lat, $lng, $capacity, $occupants, $status, $facility_type, $lng, $lat]);
+            } else {
+                $stmt = $pdo->prepare("
+                    INSERT INTO evacuation_centers 
+                        (name, barangay, latitude, longitude, capacity, current_occupants, status, facility_type, geo_point) 
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+                ");
+                $stmt->execute([$name, $target_brgy, $lat, $lng, $capacity, $occupants, $status, $facility_type, $lng, $lat]);
+            }
             echo json_encode(['success' => true, 'message' => 'Temporary evacuation facility registered successfully.']);
-        } else {
-            $err = $stmt ? $stmt->error : $conn->error;
-            if ($stmt) $stmt->close();
-            echo json_encode(['success' => false, 'message' => 'Database Error: ' . $err]);
+        } catch (Throwable $e) {
+            echo json_encode(['success' => false, 'message' => 'Database Error: ' . $e->getMessage()]);
         }
         exit();
     }
@@ -2200,11 +1976,13 @@ if ($action === 'add_team') {
         }
 
         if ($id > 0) {
-            $stmt = $conn->prepare("UPDATE evacuation_centers SET current_occupants = ?, status = ?, facility_type = ?, last_updated = CURRENT_TIMESTAMP WHERE id = ?");
-            $stmt->bind_param("issi", $occupants, $status, $facility_type, $id);
-            
-            if ($stmt->execute()) { echo "success"; } else { echo "Database Error: " . $stmt->error; }
-            $stmt->close();
+            try {
+                $stmt = $pdo->prepare("UPDATE evacuation_centers SET current_occupants = ?, status = ?, facility_type = ?, last_updated = CURRENT_TIMESTAMP WHERE id = ?");
+                $stmt->execute([$occupants, $status, $facility_type, $id]);
+                echo "success";
+            } catch (Throwable $e) {
+                echo "Database Error: " . $e->getMessage();
+            }
         } else {
             echo "Invalid Facility ID.";
         }
@@ -2214,46 +1992,38 @@ if ($action === 'add_team') {
     if ($action === 'delete_center') {
         requireRole($ADMIN_TIER_ROLES, $role);
         $id = (int)$_POST['id'];
-        $stmt = $conn->prepare("DELETE FROM evacuation_centers WHERE id = ?");
-        if ($stmt) {
-            $stmt->bind_param("i", $id);
-            if ($stmt->execute()) { ob_end_clean(); echo "success"; }
-            $stmt->close();
-        }
+        $stmt = $pdo->prepare("DELETE FROM evacuation_centers WHERE id = ?");
+        $stmt->execute([$id]);
+        ob_end_clean(); echo "success";
         exit();
     }
     
     if (isset($_POST['action']) && $_POST['action'] === 'end_broadcast') {
-    requireRole($ADMIN_TIER_ROLES, $role);
-    while (ob_get_level() > 0) { ob_end_clean(); }
-    $id = (int)$_POST['id'];
+        requireRole($ADMIN_TIER_ROLES, $role);
+        while (ob_get_level() > 0) { ob_end_clean(); }
+        $id = (int)$_POST['id'];
 
-    if ($role === 'superadmin') {
-        $stmt = $conn->prepare("UPDATE broadcasts SET is_active = 0 WHERE id = ?");
-        $stmt->bind_param("i", $id);
-    } else {
-        $stmt = $conn->prepare("UPDATE broadcasts SET is_active = 0 WHERE id = ? AND (LOWER(TRIM(target_barangay)) = LOWER(?) OR target_barangay IS NULL)");
-        $stmt->bind_param("is", $id, $admin_brgy);
+        try {
+            if ($role === 'superadmin') {
+                $stmt = $pdo->prepare("UPDATE broadcasts SET is_active = 0 WHERE id = ?");
+                $stmt->execute([$id]);
+            } else {
+                $stmt = $pdo->prepare("UPDATE broadcasts SET is_active = 0 WHERE id = ? AND (LOWER(TRIM(target_barangay)) = LOWER(?) OR target_barangay IS NULL)");
+                $stmt->execute([$id, $admin_brgy]);
+            }
+            echo "success";
+        } catch (Throwable $e) {
+            echo "error";
+        }
+        exit();
     }
-
-    if ($stmt && $stmt->execute()) {
-        echo "success";
-        $stmt->close();
-    } else {
-        echo "error";
-    }
-    exit();
-}
 
     if ($action === 'delete_archived') {
         requireRole($ADMIN_TIER_ROLES, $role);
         $id = (int)$_POST['id'];
-        $stmt = $conn->prepare("DELETE FROM incidents WHERE id = ?");
-        if ($stmt) {
-            $stmt->bind_param("i", $id);
-            if ($stmt->execute()) { ob_end_clean(); echo "success"; }
-            $stmt->close();
-        }
+        $stmt = $pdo->prepare("DELETE FROM incidents WHERE id = ?");
+        $stmt->execute([$id]);
+        ob_end_clean(); echo "success";
         exit();
     }
 
@@ -2275,15 +2045,13 @@ if ($action === 'add_team') {
             exit();
         }
         
-        $stmt = $conn->prepare("UPDATE users SET role = ? WHERE id = ?");
-        $stmt->bind_param("si", $new_role, $target_user);
-        
-        if ($stmt->execute()) { 
-            echo json_encode(['success' => true]); 
-        } else { 
-            echo json_encode(['success' => false, 'message' => $stmt->error]); 
+        try {
+            $stmt = $pdo->prepare("UPDATE users SET role = ? WHERE id = ?");
+            $stmt->execute([$new_role, $target_user]);
+            echo json_encode(['success' => true]);
+        } catch (Throwable $e) {
+            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
         }
-        $stmt->close();
         exit();
     }
 
@@ -2292,11 +2060,13 @@ if ($action === 'add_team') {
         $target_user = (int)$_POST['user_id'];
         $current_status = $_POST['current_status'];
         $new_status = ($current_status === 'Active') ? 'Suspended' : 'Active';
-        $stmt = $conn->prepare("UPDATE users SET status = ? WHERE id = ?");
-        $stmt->bind_param("si", $new_status, $target_user);
-        if ($stmt->execute()) { ob_end_clean(); echo json_encode(['success' => true]); } 
-        else { ob_end_clean(); echo json_encode(['success' => false, 'message' => $stmt->error]); }
-        $stmt->close();
+        try {
+            $stmt = $pdo->prepare("UPDATE users SET status = ? WHERE id = ?");
+            $stmt->execute([$new_status, $target_user]);
+            ob_end_clean(); echo json_encode(['success' => true]);
+        } catch (Throwable $e) {
+            ob_end_clean(); echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+        }
         exit();
     }
 
@@ -2310,11 +2080,9 @@ if ($action === 'add_team') {
             exit();
         }
 
-        $chk = $conn->prepare("SELECT role FROM users WHERE id = ?");
-        $chk->bind_param("i", $target_user);
-        $chk->execute();
-        $user_row = $chk->get_result()->fetch_assoc();
-        $chk->close();
+        $chk = $pdo->prepare("SELECT role FROM users WHERE id = ?");
+        $chk->execute([$target_user]);
+        $user_row = $chk->fetch();
 
         if (!$user_row) {
             ob_end_clean();
@@ -2328,30 +2096,22 @@ if ($action === 'add_team') {
             exit();
         }
 
-        $conn->begin_transaction();
+        $pdo->beginTransaction();
         try {
-            $del_prof = $conn->prepare("DELETE FROM user_profiles WHERE user_id = ?");
-            $del_prof->bind_param("i", $target_user);
-            $del_prof->execute();
-            $del_prof->close();
+            $del_prof = $pdo->prepare("DELETE FROM user_profiles WHERE user_id = ?");
+            $del_prof->execute([$target_user]);
 
-            $upd_inc = $conn->prepare("UPDATE incidents SET reported_by = NULL WHERE reported_by = ?");
-            if ($upd_inc) {
-                $upd_inc->bind_param("i", $target_user);
-                $upd_inc->execute();
-                $upd_inc->close();
-            }
+            $upd_inc = $pdo->prepare("UPDATE incidents SET reported_by = NULL WHERE reported_by = ?");
+            $upd_inc->execute([$target_user]);
 
-            $stmt = $conn->prepare("DELETE FROM users WHERE id = ?");
-            $stmt->bind_param("i", $target_user);
-            $stmt->execute();
-            $stmt->close();
+            $stmt = $pdo->prepare("DELETE FROM users WHERE id = ?");
+            $stmt->execute([$target_user]);
 
-            $conn->commit();
+            $pdo->commit();
             ob_end_clean();
             echo json_encode(['success' => true]);
-        } catch (Exception $e) {
-            $conn->rollback();
+        } catch (Throwable $e) {
+            $pdo->rollBack();
             ob_end_clean();
             echo json_encode(['success' => false, 'message' => $e->getMessage()]);
         }

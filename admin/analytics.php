@@ -7,7 +7,7 @@ if (session_status() === PHP_SESSION_NONE) {
 require_once '../php/auth.php';
 
 if (!isset($auth) || !($auth instanceof Auth)) { 
-    $auth = new Auth($conn); 
+    $auth = new Auth($pdo); 
 }
 
 if (!$auth->isSuperAdmin()) {
@@ -21,24 +21,24 @@ class AnalyticsQueryBuilder {
     public static function build(string $period, string $dateColumn = 'created_at'): array {
         switch (strtolower(trim($period))) {
             case 'today':
-                return ['clause' => " AND DATE($dateColumn) = CURDATE() ", 'group' => "DATE_FORMAT($dateColumn, '%h:00 %p')"];
+                return ['clause' => " AND ($dateColumn)::date = CURRENT_DATE ", 'group' => "to_char($dateColumn, 'HH12:00 AM')"];
             case 'weekly':
             case 'week':
-                return ['clause' => " AND $dateColumn >= DATE_SUB(NOW(), INTERVAL 1 WEEK) ", 'group' => "DATE_FORMAT($dateColumn, '%a (%b %d)')"];
+                return ['clause' => " AND $dateColumn >= NOW() - INTERVAL '1 week' ", 'group' => "to_char($dateColumn, 'Dy (Mon DD)')"];
             case 'monthly':
             case 'month':
-                return ['clause' => " AND $dateColumn >= DATE_SUB(NOW(), INTERVAL 1 MONTH) ", 'group' => "DATE_FORMAT($dateColumn, 'Week %u (%b)')"];
+                return ['clause' => " AND $dateColumn >= NOW() - INTERVAL '1 month' ", 'group' => "to_char($dateColumn, '\"Week\" IW (Mon)')"];
             case 'yearly':
             case 'year':
-                return ['clause' => " AND $dateColumn >= DATE_SUB(NOW(), INTERVAL 1 YEAR) ", 'group' => "DATE_FORMAT($dateColumn, '%b %Y')"];
+                return ['clause' => " AND $dateColumn >= NOW() - INTERVAL '1 year' ", 'group' => "to_char($dateColumn, 'Mon YYYY')"];
             case 'all':
             default:
-                return ['clause' => "", 'group' => "DATE_FORMAT($dateColumn, '%Y-%m')"];
+                return ['clause' => "", 'group' => "to_char($dateColumn, 'YYYY-MM')"];
         }
     }
 }
 
-function getAuthoritativeMonthName(mysqli $conn): string {
+function getAuthoritativeMonthName(PDO $pdo): string {
     $monthNames = [
         1 => 'January', 2 => 'February', 3 => 'March', 4 => 'April',
         5 => 'May', 6 => 'June', 7 => 'July', 8 => 'August',
@@ -54,7 +54,7 @@ function getAuthoritativeMonthName(mysqli $conn): string {
         CURLOPT_SSL_VERIFYPEER => false
     ]);
     $header = curl_exec($ch);
-    curl_close($ch);
+    unset($ch);
 
     if ($header && preg_match('/^Date:\s*(.*)$/mi', $header, $matches)) {
         $networkTime = strtotime(trim($matches[1]));
@@ -64,8 +64,8 @@ function getAuthoritativeMonthName(mysqli $conn): string {
         }
     }
 
-    $dbMax = $conn->query("SELECT MONTH(MAX(created_at)) AS m FROM incidents");
-    if ($dbMax && $row = $dbMax->fetch_assoc()) {
+    $dbMax = $pdo->query("SELECT EXTRACT(MONTH FROM MAX(created_at))::int AS m FROM incidents");
+    if ($dbMax && ($row = $dbMax->fetch())) {
         if (!empty($row['m'])) {
             $m = (int)$row['m'];
             return $monthNames[$m] ?? 'October';
@@ -75,7 +75,7 @@ function getAuthoritativeMonthName(mysqli $conn): string {
     return $monthNames[(int)date('n')] ?? 'October';
 }
 
-$current_active_month = getAuthoritativeMonthName($conn);
+$current_active_month = getAuthoritativeMonthName($pdo);
 
 function getCloudinaryUrl(?string $path): string {
     if (empty($path) || $path === 'NULL' || $path === 'null') return '';
@@ -130,20 +130,18 @@ $vault_time_filter = $_GET['vault_time'] ?? 'all';
 $vault_query_cfg = AnalyticsQueryBuilder::build($vault_time_filter, 'i.created_at');
 $chart_query_cfg = AnalyticsQueryBuilder::build($time_filter, 'created_at');
 
-$where_clause = "WHERE i.status = 'archived' " . $vault_query_cfg['clause'];
+$where_clause = "WHERE lower(i.status) = 'archived' " . $vault_query_cfg['clause'];
 $params = [];
-$types = "";
 
 if ($type_filter !== 'all') {
-    $where_clause .= " AND i.incident_type LIKE ?";
-    $types .= "s";
+    $where_clause .= " AND i.incident_type ILIKE ?";
     $params[] = "%" . $type_filter . "%";
 }
 
 // 2. OPTIMIZED ARCHIVED INCIDENTS
 $query = "
     SELECT i.id, i.barangay, i.incident_type, i.severity, i.latitude, i.longitude, i.image_path, i.created_at,
-           DATE_FORMAT(i.created_at, '%b %d, %Y - %h:%i %p') as date_str,
+           to_char(i.created_at, 'Mon DD, YYYY - HH12:MI AM') as date_str,
            COALESCE(log_sub.initial_log, 'No user details provided.') as initial_log,
            log_sub.arrived_at,
            log_sub.resolved_at,
@@ -151,11 +149,11 @@ $query = "
     FROM incidents i 
     LEFT JOIN (
         SELECT il.incident_id,
-               SUBSTRING_INDEX(GROUP_CONCAT(il.log_message ORDER BY il.created_at ASC SEPARATOR '|||'), '|||', 1) as initial_log,
+               (array_agg(il.log_message ORDER BY il.created_at ASC, il.id ASC))[1] as initial_log,
                MIN(CASE WHEN LOWER(il.log_message) LIKE '%scene%' THEN il.created_at END) as arrived_at,
                MAX(il.created_at) as resolved_at,
-               GROUP_CONCAT(CONCAT(DATE_FORMAT(il.created_at, '%h:%i %p'), '|-|', IFNULL(u.username, 'System'), '|-|', il.log_message) 
-                            ORDER BY il.created_at DESC, il.id DESC SEPARATOR '|||') as all_logs
+               string_agg(to_char(il.created_at, 'HH12:MI AM') || '|-|' || COALESCE(u.username, 'System') || '|-|' || il.log_message, '|||'
+                          ORDER BY il.created_at DESC, il.id DESC) as all_logs
         FROM incident_logs il
         LEFT JOIN users u ON il.user_id = u.id
         GROUP BY il.incident_id
@@ -163,39 +161,36 @@ $query = "
     $where_clause
     ORDER BY i.created_at DESC
 ";
-$stmt = $conn->prepare($query);
-if (!empty($params)) { $stmt->bind_param($types, ...$params); }
-$stmt->execute();
-$archived_incidents = ($res = $stmt->get_result()) ? $res->fetch_all(MYSQLI_ASSOC) : [];
-$stmt->close();
+$stmt = $pdo->prepare($query);
+$stmt->execute($params);
+$archived_incidents = $stmt->fetchAll();
 $js_incidents = json_encode($archived_incidents ?: []);
 
 // 3. OPTIMIZED DETAILED REPORT BIN
 $bin_query = "
     SELECT i.id, i.barangay, i.incident_type, i.status, i.image_path, i.created_at, i.admin_remarks,
-           DATE_FORMAT(i.created_at, '%b %d, %Y - %h:%i %p') as date_str,
+           to_char(i.created_at, 'Mon DD, YYYY - HH12:MI AM') as date_str,
            sr.reason as spam_reason,
-           DATE_FORMAT(sr.created_at, '%b %d, %Y - %h:%i %p') as rejected_date_str,
+           to_char(sr.created_at, 'Mon DD, YYYY - HH12:MI AM') as rejected_date_str,
            COALESCE(b_log.initial_log, 'No user log entered.') as initial_log,
            b_log.all_logs
     FROM incidents i 
     LEFT JOIN spam_reports sr ON i.id = sr.incident_id
     LEFT JOIN (
         SELECT il.incident_id,
-               SUBSTRING_INDEX(GROUP_CONCAT(il.log_message ORDER BY il.created_at ASC SEPARATOR '|||'), '|||', 1) as initial_log,
-               GROUP_CONCAT(CONCAT(DATE_FORMAT(il.created_at, '%h:%i %p'), '|-|', IFNULL(u.username, 'System'), '|-|', il.log_message) 
-                            ORDER BY il.created_at DESC, il.id DESC SEPARATOR '|||') as all_logs
+               (array_agg(il.log_message ORDER BY il.created_at ASC, il.id ASC))[1] as initial_log,
+               string_agg(to_char(il.created_at, 'HH12:MI AM') || '|-|' || COALESCE(u.username, 'System') || '|-|' || il.log_message, '|||'
+                          ORDER BY il.created_at DESC, il.id DESC) as all_logs
         FROM incident_logs il
         LEFT JOIN users u ON il.user_id = u.id
         GROUP BY il.incident_id
     ) b_log ON i.id = b_log.incident_id
-    WHERE i.status IN ('rejected', 'spam', 'out_of_range')
+    WHERE lower(i.status) IN ('rejected', 'spam', 'out_of_range')
     ORDER BY i.created_at DESC
 ";
-$stmt_bin = $conn->prepare($bin_query);
+$stmt_bin = $pdo->prepare($bin_query);
 $stmt_bin->execute();
-$bin_incidents = ($bin_res = $stmt_bin->get_result()) ? $bin_res->fetch_all(MYSQLI_ASSOC) : [];
-$stmt_bin->close();
+$bin_incidents = $stmt_bin->fetchAll();
 $js_bin_incidents = json_encode($bin_incidents ?: []);
 
 // 4. SUMMARY BREAKDOWN STATS
@@ -275,9 +270,9 @@ $sentiment_counts = [
 
 $all_evaluated_reports = array_merge($archived_incidents ?? [], $bin_incidents ?? []);
 if (empty($all_evaluated_reports)) {
-    $fallback_logs = $conn->query("SELECT log_message FROM incident_logs ORDER BY id DESC LIMIT 50");
+    $fallback_logs = $pdo->query("SELECT log_message FROM incident_logs ORDER BY id DESC LIMIT 50");
     if ($fallback_logs) {
-        while ($l = $fallback_logs->fetch_assoc()) {
+        while ($l = $fallback_logs->fetch()) {
             $all_evaluated_reports[] = ['initial_log' => $l['log_message']];
         }
     }
@@ -302,40 +297,38 @@ foreach ($archived_incidents as &$inc_item) {
 unset($inc_item);
 
 // 6. CHARTS & BROADCASTS
-$broadcast_history = ($b_res = $conn->query("SELECT *, DATE_FORMAT(created_at, '%M %d, %Y - %h:%i %p') as date_str FROM broadcasts ORDER BY created_at DESC")) ? $b_res->fetch_all(MYSQLI_ASSOC) : [];
-$types_res = $conn->query("SELECT DISTINCT incident_type FROM incidents WHERE status = 'archived'");
-$unique_types = [];
-while ($t = $types_res->fetch_assoc()) { $unique_types[] = $t['incident_type']; }
+$broadcast_history = ($b_res = $pdo->query("SELECT *, to_char(created_at, 'FMMonth DD, YYYY - HH12:MI AM') as date_str FROM broadcasts ORDER BY created_at DESC")) ? $b_res->fetchAll() : [];
+$types_res = $pdo->query("SELECT DISTINCT incident_type FROM incidents WHERE lower(status) = 'archived'");
+$unique_types = $types_res ? $types_res->fetchAll(PDO::FETCH_COLUMN) : [];
 
-$chart_type_res = $conn->query("
+$chart_type_res = $pdo->query("
     SELECT incident_type, COUNT(*) as count 
     FROM incidents 
-    WHERE status NOT IN ('rejected', 'spam', 'out_of_range') {$chart_query_cfg['clause']} 
+    WHERE lower(status) NOT IN ('rejected', 'spam', 'out_of_range') {$chart_query_cfg['clause']} 
     GROUP BY incident_type 
     ORDER BY count DESC
 ");
 $type_labels = []; $type_data = []; $type_colors = [];
 $palette = ['#0284c7', '#dc2626', '#d97706', '#16a34a', '#7c3aed', '#ca8a04', '#0d9488', '#2563eb', '#9333ea', '#e11d48'];
 $color_idx = 0;
-while ($row = $chart_type_res->fetch_assoc()) {
+while ($row = $chart_type_res->fetch()) {
     $type_labels[] = strtoupper($row['incident_type']);
     $type_data[] = (int)$row['count'];
     $type_colors[] = $palette[$color_idx % count($palette)];
     $color_idx++;
 }
 
-$dates_res = $conn->query("SELECT created_at FROM incidents WHERE status NOT IN ('rejected', 'spam', 'out_of_range')");
-$seasonality_dates = [];
-while ($row = $dates_res->fetch_assoc()) { $seasonality_dates[] = $row['created_at']; }
+$dates_res = $pdo->query("SELECT created_at FROM incidents WHERE lower(status) NOT IN ('rejected', 'spam', 'out_of_range')");
+$seasonality_dates = $dates_res ? $dates_res->fetchAll(PDO::FETCH_COLUMN) : [];
 
-$evac_res = $conn->query("
+$evac_res = $pdo->query("
     SELECT name, capacity, COALESCE(current_occupants, 0) as current_occupants 
     FROM evacuation_centers 
     ORDER BY capacity DESC 
     LIMIT 10
 ");
 $evac_labels = []; $evac_capacity = []; $evac_occupants = [];
-while ($row = $evac_res->fetch_assoc()) {
+while ($row = $evac_res->fetch()) {
     $evac_labels[] = strlen($row['name']) > 15 ? substr($row['name'], 0, 15) . '...' : $row['name'];
     $evac_capacity[] = $row['capacity'];
     $evac_occupants[] = $row['current_occupants'];

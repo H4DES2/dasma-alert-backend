@@ -4,16 +4,14 @@ require_once '../php/config.php';
 $s_user_id = (int)($_SESSION['user_id'] ?? 0);
 $s_role    = $_SESSION['role'] ?? '';
 
-$stmt = $conn->prepare("
+$stmt = $pdo->prepare("
     SELECT u.username, u.first_name, p.theme, p.font_size, p.profile_photo
     FROM users u
     LEFT JOIN user_profiles p ON u.id = p.user_id
     WHERE u.id = ?
 ");
-$stmt->bind_param("i", $s_user_id);
-$stmt->execute();
-$user_data = $stmt->get_result()->fetch_assoc() ?? [];
-$stmt->close();
+$stmt->execute([$s_user_id]);
+$user_data = $stmt->fetch() ?: [];
 
 $ALLOWED_THEMES = ['light', 'dark'];
 $ALLOWED_FONTS  = ['12px', '14px', '16px', '18px', '20px', '22px', '24px'];

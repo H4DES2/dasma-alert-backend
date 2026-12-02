@@ -7,7 +7,7 @@ if (session_status() === PHP_SESSION_NONE) {
 require_once '../php/auth.php';
 
 if (!isset($auth) || !($auth instanceof Auth)) { 
-    $auth = new Auth($conn); 
+    $auth = new Auth($pdo); 
 }
 
 if (!$auth->isSuperAdmin() && !$auth->isAdmin()) {
@@ -22,35 +22,29 @@ $user_id = (int)($_SESSION['user_id'] ?? 0);
 session_write_close();
 
 // Use prepared statement for user barangay lookup
-$u_stmt = $conn->prepare("SELECT barangay FROM users WHERE id = ?");
-$u_stmt->bind_param("i", $user_id);
-$u_stmt->execute();
-$u_data  = $u_stmt->get_result()->fetch_assoc();
-$u_stmt->close();
+$u_stmt = $pdo->prepare("SELECT barangay FROM users WHERE id = ?");
+$u_stmt->execute([$user_id]);
+$u_data  = $u_stmt->fetch() ?: [];
 $my_brgy = trim($u_data['barangay'] ?? '');
 
 $barangays = [];
-$b_res = $conn->query("SELECT name FROM barangays WHERE status = 'active' ORDER BY name ASC");
+$b_res = $pdo->query("SELECT name FROM barangays WHERE lower(status) = 'active' ORDER BY name ASC");
 if ($b_res) {
-    while ($row = $b_res->fetch_assoc()) {
-        $barangays[] = $row['name'];
-    }
+    $barangays = $b_res->fetchAll(PDO::FETCH_COLUMN);
 }
 
 // KPI queries with prepared statements
+$order_sql = "ORDER BY status ASC, CASE team_type WHEN 'Medic' THEN 1 WHEN 'Fire' THEN 2 WHEN 'Rescue' THEN 3 WHEN 'Police' THEN 4 ELSE 5 END ASC";
 if ($role === 'admin' && !empty($my_brgy)) {
-        // Exact barangay match only (Burol ≠ Burol I/II/III)
+    // Exact barangay match only (Burol ≠ Burol I/II/III)
     $brgy_cond = "(LOWER(TRIM(assigned_barangay)) = LOWER(?)
                    OR LOWER(TRIM(assigned_barangay)) = 'city-wide'
                    OR assigned_barangay IS NULL OR TRIM(assigned_barangay) = '')";
 
-    $countTeams = function (string $status_sql = '') use ($conn, $brgy_cond, $my_brgy): int {
-        $s = $conn->prepare("SELECT COUNT(*) AS count FROM response_teams WHERE $status_sql $brgy_cond");
-        $s->bind_param("s", $my_brgy);
-        $s->execute();
-        $n = (int)$s->get_result()->fetch_assoc()['count'];
-        $s->close();
-        return $n;
+    $countTeams = function (string $status_sql = '') use ($pdo, $brgy_cond, $my_brgy): int {
+        $s = $pdo->prepare("SELECT COUNT(*) FROM response_teams WHERE $status_sql $brgy_cond");
+        $s->execute([$my_brgy]);
+        return (int)$s->fetchColumn();
     };
 
     $total_teams = $countTeams();
@@ -58,24 +52,20 @@ if ($role === 'admin' && !empty($my_brgy)) {
     $dep_teams   = $countTeams("LOWER(TRIM(status)) IN ('deployed','on-scene') AND");
     $maint_teams = $countTeams("LOWER(TRIM(status)) = 'maintenance' AND");
 
-    $s = $conn->prepare("SELECT * FROM response_teams WHERE $brgy_cond ORDER BY status ASC, team_type ASC");
-    $s->bind_param("s", $my_brgy);
-    $s->execute();
-    $teams_result = $s->get_result();
-    $s->close();
+    $s = $pdo->prepare("SELECT * FROM response_teams WHERE $brgy_cond $order_sql");
+    $s->execute([$my_brgy]);
+    $teams = $s->fetchAll();
 } else {
-    $total_teams  = (int)($conn->query("SELECT COUNT(*) as count FROM response_teams")->fetch_assoc()['count'] ?? 0);
-    $avail_teams  = (int)($conn->query("SELECT COUNT(*) as count FROM response_teams WHERE status IN ('available', 'operational')")->fetch_assoc()['count'] ?? 0);
-    $dep_teams    = (int)($conn->query("SELECT COUNT(*) as count FROM response_teams WHERE status IN ('deployed','on-scene')")->fetch_assoc()['count'] ?? 0);
-    $maint_teams  = (int)($conn->query("SELECT COUNT(*) as count FROM response_teams WHERE status = 'maintenance'")->fetch_assoc()['count'] ?? 0);
-    $teams_result = $conn->query("SELECT * FROM response_teams ORDER BY status ASC, team_type ASC");
+    $total_teams = (int)$pdo->query("SELECT COUNT(*) FROM response_teams")->fetchColumn();
+    $avail_teams = (int)$pdo->query("SELECT COUNT(*) FROM response_teams WHERE lower(trim(status)) IN ('available', 'operational')")->fetchColumn();
+    $dep_teams   = (int)$pdo->query("SELECT COUNT(*) FROM response_teams WHERE lower(trim(status)) IN ('deployed','on-scene')")->fetchColumn();
+    $maint_teams = (int)$pdo->query("SELECT COUNT(*) FROM response_teams WHERE lower(trim(status)) = 'maintenance'")->fetchColumn();
+    $teams       = $pdo->query("SELECT * FROM response_teams $order_sql")->fetchAll();
 }
 
-$teams = [];
 $avail_list = $dep_list = $maint_list = [];
 
-if ($teams_result && $teams_result->num_rows > 0) {
-    $teams = $teams_result->fetch_all(MYSQLI_ASSOC);
+if (!empty($teams)) {
     foreach ($teams as $t) {
         $st = strtolower(trim($t['status']));
         if ($st === 'available' || $st === 'operational')                 $avail_list[] = $t;

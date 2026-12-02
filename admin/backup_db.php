@@ -4,50 +4,43 @@ require_once '../php/config.php';
 require_once '../php/auth.php';
 
 if (!isset($auth) || !($auth instanceof Auth)) {
-    $auth = new Auth($conn);
+    $auth = new Auth($pdo);
 }
 if (!$auth->isSuperAdmin()) {
     die("Unauthorized Access.");
 }
 
-$tables = [];
-$result = $conn->query("SHOW TABLES");
-while ($row = $result->fetch_row()) {
-    $tables[] = $row[0];
-}
+$tables = $pdo->query("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename ASC")->fetchAll(PDO::FETCH_COLUMN);
 
-$sqlScript  = "-- CDRRMO Command Center Database Backup\n";
+$sqlScript  = "-- CDRRMO Command Center Database Backup (PostgreSQL)\n";
 $sqlScript .= "-- Generated: " . date('Y-m-d H:i:s') . "\n\n";
-$sqlScript .= "SET FOREIGN_KEY_CHECKS=0;\n\n";
+$sqlScript .= "BEGIN;\n\n";
 
 foreach ($tables as $table) {
-    // Structure
-    $result = $conn->query("SHOW CREATE TABLE `$table`");
-    $row = $result->fetch_row();
-    $sqlScript .= "\n\nDROP TABLE IF EXISTS `$table`;\n";
-    $sqlScript .= $row[1] . ";\n\n";
+    $quotedTable = '"' . str_replace('"', '""', $table) . '"';
+    $sqlScript .= "\n-- Data for table {$quotedTable}\n";
 
-    // Data — PATCH VULN-A12: removed outer for($i) loop that was draining the result set
-    $result = $conn->query("SELECT * FROM `$table`");
-    if (!$result) continue;
+    $stmt = $pdo->query("SELECT * FROM {$quotedTable}");
+    if (!$stmt) continue;
 
-    $columnCount = $result->field_count;
-
-    while ($row = $result->fetch_row()) {
+    while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+        $cols = array_map(fn($c) => '"' . str_replace('"', '""', $c) . '"', array_keys($row));
         $values = [];
-        for ($j = 0; $j < $columnCount; $j++) {
-            if ($row[$j] === null) {
+        foreach ($row as $val) {
+            if ($val === null) {
                 $values[] = 'NULL';
+            } elseif (is_bool($val)) {
+                $values[] = $val ? 'TRUE' : 'FALSE';
             } else {
-                $values[] = '"' . $conn->real_escape_string($row[$j]) . '"';
+                $values[] = $pdo->quote((string)$val);
             }
         }
-        $sqlScript .= "INSERT INTO `$table` VALUES(" . implode(',', $values) . ");\n";
+        $sqlScript .= "INSERT INTO {$quotedTable} (" . implode(', ', $cols) . ") VALUES (" . implode(', ', $values) . ");\n";
     }
     $sqlScript .= "\n";
 }
 
-$sqlScript .= "\nSET FOREIGN_KEY_CHECKS=1;\n";
+$sqlScript .= "\nCOMMIT;\n";
 
 if (!empty($sqlScript)) {
     $backup_file_name = 'CDRRMO_Database_Backup_' . date('Y-m-d_H-i-s') . '.sql';

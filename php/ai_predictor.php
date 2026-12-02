@@ -45,7 +45,7 @@ if (empty($geminiApiKey)) {
 // ---------------------------------------------------------
 // 2. AUTHORITATIVE MONTH RESOLUTION (IMMUNE TO OS CLOCK TAMPERING)
 // ---------------------------------------------------------
-function getAuthoritativeMonth(mysqli $conn): int {
+function getAuthoritativeMonth(PDO $pdo): int {
     // 1. Check trusted public network date (immune to local Windows clock changes)
     $ch = curl_init('https://www.google.com');
     curl_setopt_array($ch, [
@@ -56,7 +56,7 @@ function getAuthoritativeMonth(mysqli $conn): int {
         CURLOPT_SSL_VERIFYPEER => false
     ]);
     $header = curl_exec($ch);
-    curl_close($ch);
+    unset($ch);
 
     if ($header && preg_match('/^Date:\s*(.*)$/mi', $header, $matches)) {
         $networkTime = strtotime(trim($matches[1]));
@@ -66,8 +66,8 @@ function getAuthoritativeMonth(mysqli $conn): int {
     }
 
     // 2. Fallback: Anchor to the latest actual incident logged in the database
-    $dbMax = $conn->query("SELECT MONTH(MAX(created_at)) AS m FROM incidents");
-    if ($dbMax && $row = $dbMax->fetch_assoc()) {
+    $dbMax = $pdo->query("SELECT EXTRACT(MONTH FROM MAX(created_at))::int AS m FROM incidents");
+    if ($dbMax && ($row = $dbMax->fetch())) {
         if (!empty($row['m'])) {
             return (int)$row['m'];
         }
@@ -78,22 +78,20 @@ function getAuthoritativeMonth(mysqli $conn): int {
 }
 
 // Strictly force the authoritative month — do not accept client $_GET['month']
-$target_month = getAuthoritativeMonth($conn);
+$target_month = getAuthoritativeMonth($pdo);
 $target_brgy  = isset($_GET['barangay']) ? trim($_GET['barangay']) : '';
 
 $whereClauses = [
     "barangay IS NOT NULL",
     "barangay != ''",
     "incident_type IS NOT NULL",
-    "MONTH(created_at) = ?"
+    "EXTRACT(MONTH FROM created_at)::int = ?"
 ];
 $params = [$target_month];
-$types  = "i";
 
 if (!empty($target_brgy)) {
     $whereClauses[] = "LOWER(TRIM(barangay)) = LOWER(?)";
     $params[] = $target_brgy;
-    $types   .= "s";
 }
 
 $whereSql = implode(" AND ", $whereClauses);
@@ -108,7 +106,7 @@ if (empty($targetModel)) {
     curl_setopt($chModels, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($chModels, CURLOPT_SSL_VERIFYPEER, false);
     $modelsRes = curl_exec($chModels);
-    curl_close($chModels);
+    unset($chModels);
 
     $modelsData = json_decode($modelsRes, true);
     if (!empty($modelsData['models'])) {
@@ -142,27 +140,23 @@ $query = "
     SELECT 
         TRIM(barangay) AS barangay,
         TRIM(incident_type) AS incident_type,
-        MONTH(created_at) AS month,
+        EXTRACT(MONTH FROM created_at)::int AS month,
         COUNT(*) AS occurrences,
         SUM(CASE WHEN LOWER(severity) = 'critical' THEN 1 ELSE 0 END) AS critical_count,
-        ROUND(AVG(latitude), 6) AS lat,
-        ROUND(AVG(longitude), 6) AS lng
+        ROUND(AVG(latitude)::numeric, 6) AS lat,
+        ROUND(AVG(longitude)::numeric, 6) AS lng
     FROM incidents
     WHERE {$whereSql}
-    GROUP BY TRIM(barangay), TRIM(incident_type), MONTH(created_at)
+    GROUP BY TRIM(barangay), TRIM(incident_type), EXTRACT(MONTH FROM created_at)::int
     ORDER BY occurrences DESC, critical_count DESC
     LIMIT 60
 ";
 
-$stmt = $conn->prepare($query);
-if (!empty($params)) {
-    $stmt->bind_param($types, ...$params);
-}
-$stmt->execute();
-$dbResult = $stmt->get_result();
+$stmt = $pdo->prepare($query);
+$stmt->execute($params);
 
 $dataset = [];
-while ($row = $dbResult->fetch_assoc()) {
+while ($row = $stmt->fetch()) {
     $dataset[] = [
         'barangay'       => $row['barangay'],
         'incident'       => $row['incident_type'],
@@ -173,7 +167,6 @@ while ($row = $dbResult->fetch_assoc()) {
         'lng'            => (float)$row['lng']
     ];
 }
-$stmt->close();
 
 if (empty($dataset)) {
     echo json_encode([
@@ -241,7 +234,7 @@ curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
 $apiResponse = curl_exec($ch);
 $httpStatus  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
 $curlErr     = curl_error($ch);
-curl_close($ch);
+unset($ch);
 
 if ($httpStatus !== 200 || !empty($curlErr)) {
     echo json_encode([

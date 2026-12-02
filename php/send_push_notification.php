@@ -59,7 +59,7 @@ function getFirebaseAccessToken(): string {
     curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
 
     $response = curl_exec($ch);
-    curl_close($ch);
+    unset($ch);
 
     $data = json_decode($response, true);
     return $data['access_token'] ?? '';
@@ -110,7 +110,7 @@ function sendPushNotification(string $accessToken, string $projectId, string $de
 
     $response = curl_exec($ch);
     $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    unset($ch);
 
     if ($httpCode !== 200) {
         error_log("[FCM Error $httpCode] " . $response);

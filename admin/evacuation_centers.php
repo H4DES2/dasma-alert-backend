@@ -7,7 +7,7 @@ if (session_status() === PHP_SESSION_NONE) {
 require_once '../php/auth.php';
 
 if (!isset($auth) || !($auth instanceof Auth)) { 
-    $auth = new Auth($conn); 
+    $auth = new Auth($pdo); 
 }
 
 if (!$auth->isSuperAdmin() && !$auth->isAdmin()) {
@@ -22,29 +22,27 @@ $user_id = (int)($_SESSION['user_id'] ?? 0);
 session_write_close();
 
 // Admin's assigned barangay
-$u_data = ($res = $conn->query("SELECT barangay FROM users WHERE id = $user_id")) ? $res->fetch_assoc() : null;
+$u_stmt = $pdo->prepare("SELECT barangay FROM users WHERE id = ?");
+$u_stmt->execute([$user_id]);
+$u_data = $u_stmt->fetch() ?: null;
 $my_brgy = $u_data['barangay'] ?? '';
 
 $columns = "id, name, barangay, capacity, current_occupants, status, facility_type, 
-            COALESCE(latitude, ST_Y(geo_point)) AS latitude, 
-            COALESCE(longitude, ST_X(geo_point)) AS longitude";
+            COALESCE(latitude, ST_Y(geo_point::geometry)) AS latitude, 
+            COALESCE(longitude, ST_X(geo_point::geometry)) AS longitude";
 
 if ($role === 'superadmin') {
-    $query = "SELECT $columns FROM evacuation_centers ORDER BY name ASC";
+    $centers = $pdo->query("SELECT $columns FROM evacuation_centers ORDER BY name ASC")->fetchAll();
 } else {
-    $safe_brgy = $conn->real_escape_string($my_brgy);
-    $query = "SELECT $columns FROM evacuation_centers WHERE barangay = '$safe_brgy' ORDER BY name ASC";
+    $c_stmt = $pdo->prepare("SELECT $columns FROM evacuation_centers WHERE lower(trim(barangay)) = lower(?) ORDER BY name ASC");
+    $c_stmt->execute([trim($my_brgy)]);
+    $centers = $c_stmt->fetchAll();
 }
-
-$result = $conn->query($query);
-$centers = [];
 
 // Fetch barangay list with hardcoded Dasmariñas fallback
 $brgy_list = [];
-if ($bres = $conn->query("SELECT name FROM barangays ORDER BY name ASC")) {
-    while ($b = $bres->fetch_assoc()) { 
-        $brgy_list[] = $b['name']; 
-    }
+if ($bres = $pdo->query("SELECT name FROM barangays ORDER BY name ASC")) {
+    $brgy_list = $bres->fetchAll(PDO::FETCH_COLUMN);
 }
 
 if (empty($brgy_list)) {
@@ -68,10 +66,6 @@ if (empty($brgy_list)) {
         "Santo Niño I", "Santo Niño II", "Victoria Reyes",
         "Zone I", "Zone I-A", "Zone I-B", "Zone II", "Zone III", "Zone IV"
     ];
-}
-
-if ($result && $result->num_rows > 0) {
-    $centers = $result->fetch_all(MYSQLI_ASSOC);
 }
 ?>
 <!DOCTYPE html>

@@ -29,19 +29,12 @@ if (session_status() === PHP_SESSION_NONE) {
     }
 }
 
-// 2. Global Security Headers
-header("Strict-Transport-Security: max-age=31536000; includeSubDomains; preload");
-header("X-Content-Type-Options: nosniff");
-header("X-Frame-Options: SAMEORIGIN");
-header("Referrer-Policy: strict-origin-when-cross-origin");
-header("Permissions-Policy: camera=(self), microphone=(), geolocation=(self), payment=(), usb=()");
-
 // Generate a unique per-request nonce for inline scripts
 if (!defined('CSP_NONCE')) {
     define('CSP_NONCE', base64_encode(random_bytes(16)));
 }
 
-// Global Security Headers (A Grade Standard)
+// 2. Global Security Headers (A Grade Standard)
 header("Strict-Transport-Security: max-age=31536000; includeSubDomains; preload");
 header("X-Content-Type-Options: nosniff");
 header("X-Frame-Options: SAMEORIGIN");
@@ -53,7 +46,7 @@ $csp = "default-src 'self'; " .
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com; " .
     "font-src 'self' https://fonts.gstatic.com https://unpkg.com data:; " .
     "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://mt1.google.com https://*.google.com https://res.cloudinary.com https://api.cloudinary.com https://unpkg.com https://*.arcgisonline.com https://*.arcgis.com https://*.basemaps.cartocdn.com; " .
-    "connect-src 'self' https://api.cloudinary.com https://router.project-osrm.org; " .
+    "connect-src 'self' https://api.cloudinary.com https://router.project-osrm.org https://api.open-meteo.com; " .
     "frame-ancestors 'self'; " .
     "base-uri 'self'; " .
     "form-action 'self';";
@@ -93,7 +86,7 @@ foreach ($possible_paths as $path) {
 // --- CONFIGURATION CONSTANTS ---
 // ==========================================
 define('DB_HOST',   getenv('DB_HOST') ?: ($_ENV['DB_HOST'] ?? 'localhost'));
-define('DB_PORT',   (int)(getenv('DB_PORT') ?: ($_ENV['DB_PORT'] ?? 3306)));
+define('DB_PORT',   (int)(getenv('DB_PORT') ?: ($_ENV['DB_PORT'] ?? 5432)));
 define('DB_USER',   getenv('DB_USER') ?: ($_ENV['DB_USER'] ?? 'root'));
 define('DB_PASS',   getenv('DB_PASS') ?: ($_ENV['DB_PASS'] ?? ''));
 define('DB_NAME',   getenv('DB_NAME') ?: ($_ENV['DB_NAME'] ?? 'defaultdb'));

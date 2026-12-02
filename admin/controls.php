@@ -3,7 +3,7 @@ require_once '../php/config.php';
 if (session_status() === PHP_SESSION_NONE) { session_start(); }
 require_once '../php/auth.php';
 
-$auth = new Auth($conn);
+$auth = new Auth($pdo);
 if (!$auth->isSuperAdmin()) {
     header('Location: dashboard.php');
     exit();
@@ -13,9 +13,9 @@ $s_role = $_SESSION['role'] ?? '';
 $s_user_id = $_SESSION['user_id'] ?? 0;
 session_write_close();
 
-$announcements = $conn->query("SELECT * FROM announcements ORDER BY created_at DESC")->fetch_all(MYSQLI_ASSOC);
-$guidelines = $conn->query("SELECT * FROM disaster_guidelines ORDER BY created_at DESC")->fetch_all(MYSQLI_ASSOC);
-$emergency_types = $conn->query("SELECT * FROM emergency_types ORDER BY name ASC")->fetch_all(MYSQLI_ASSOC);
+$announcements = $pdo->query("SELECT * FROM announcements ORDER BY created_at DESC")->fetchAll();
+$guidelines = $pdo->query("SELECT * FROM disaster_guidelines ORDER BY created_at DESC")->fetchAll();
+$emergency_types = $pdo->query("SELECT * FROM emergency_types ORDER BY name ASC")->fetchAll();
 $current_page = 'controls.php';
 ?>
 <!DOCTYPE html>

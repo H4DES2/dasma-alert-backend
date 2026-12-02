@@ -3,42 +3,48 @@ require_once '../php/config.php';
 if (session_status() === PHP_SESSION_NONE) { session_start(); }
 require_once '../php/auth.php';
 
-if (empty($_SESSION['user_id']) || !in_array($_SESSION['role'] ?? '', ['admin', 'superadmin'])) {
+if (empty($_SESSION['user_id']) || !in_array($_SESSION['role'] ?? '', ['admin', 'barangay_admin', 'superadmin'], true)) {
     header('Location: dashboard.php');
     exit();
 }
 
 $s_user_id  = (int)($_SESSION['user_id'] ?? 0);
-$s_barangay = $_SESSION['barangay'] ?? 'Barangay';
+$s_barangay = trim($_SESSION['barangay'] ?? '');
+if ($s_barangay === '' && $s_user_id > 0) {
+    $u_stmt = $pdo->prepare("SELECT barangay FROM users WHERE id = ?");
+    $u_stmt->execute([$s_user_id]);
+    $u_row = $u_stmt->fetch() ?: [];
+    $s_barangay = trim($u_row['barangay'] ?? '');
+}
 if (strcasecmp($s_barangay, 'Burol Main') === 0) { $s_barangay = 'Burol'; }
+if ($s_barangay !== '') { $_SESSION['barangay'] = $s_barangay; }
+session_write_close();
+
+$display_barangay = $s_barangay !== '' ? $s_barangay : 'Barangay';
 $alt_barangay = (strcasecmp($s_barangay, 'Burol') === 0) ? 'Burol Main' : $s_barangay;
 
 // Fetch Announcements
-$pdo->exec("ALTER TABLE announcements ADD COLUMN IF NOT EXISTS target_barangay VARCHAR(100) NULL DEFAULT NULL");
-
 $ann_stmt = $pdo->prepare("
     SELECT * FROM announcements 
     WHERE author_id = ? 
-       OR LOWER(TRIM(target_barangay)) = LOWER(?) 
-       OR LOWER(TRIM(target_barangay)) = LOWER(?)
+       OR (? != '' AND (LOWER(TRIM(target_barangay)) = LOWER(?) OR LOWER(TRIM(target_barangay)) = LOWER(?)))
     ORDER BY created_at DESC
 ");
-$ann_stmt->execute([$s_user_id, $s_barangay, $alt_barangay]);
+$ann_stmt->execute([$s_user_id, $s_barangay, $s_barangay, $alt_barangay]);
 $announcements = $ann_stmt->fetchAll();
 
 // Fetch Geofenced Broadcast History for this Barangay
-$pdo->exec("ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS target_barangay VARCHAR(100) NULL DEFAULT NULL");
-
 $b_stmt = $pdo->prepare("
     SELECT *, to_char(created_at, 'FMMonth DD, YYYY - HH12:MI AM') as date_str 
     FROM broadcasts 
-    WHERE LOWER(TRIM(target_barangay)) = LOWER(?) 
-       OR LOWER(TRIM(target_barangay)) = LOWER(?)
+    WHERE ? != '' AND (LOWER(TRIM(target_barangay)) = LOWER(?) OR LOWER(TRIM(target_barangay)) = LOWER(?))
     ORDER BY created_at DESC 
     LIMIT 30
 ");
-$b_stmt->execute([$s_barangay, $alt_barangay]);
+$b_stmt->execute([$s_barangay, $s_barangay, $alt_barangay]);
 $broadcast_history = $b_stmt->fetchAll();
+
+$s_barangay = $display_barangay;
 
 $current_page = 'controls.php';
 ?>
@@ -205,7 +211,7 @@ $current_page = 'controls.php';
                                         </span>
                                     </td>
                                     <td style="text-align: center; white-space: nowrap;">
-                                        <button class="action-circle bg-green" onclick="openAnnouncementModal(<?= $ann['id'] ?>, '<?= addslashes($ann['title']) ?>', '<?= addslashes(str_replace(["\r","\n"], ['\r','\n'], $ann['message'])) ?>')">
+                                        <button class="action-circle bg-green" onclick="openAnnouncementModal(<?= (int)$ann['id'] ?>, <?= htmlspecialchars(json_encode($ann['title'] ?? ''), ENT_QUOTES, 'UTF-8') ?>, <?= htmlspecialchars(json_encode($ann['message'] ?? ''), ENT_QUOTES, 'UTF-8') ?>)">
                                             <i class='bx bx-edit'></i>
                                         </button>
                                         <button class="action-circle bg-red" onclick="deleteAnnouncement(<?= $ann['id'] ?>)">

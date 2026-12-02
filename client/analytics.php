@@ -7,7 +7,8 @@ if (!isset($auth)) {
     $auth = new Auth($pdo); 
 }
 
-if (!$auth->is_logged_in()) {
+$role = $_SESSION['role'] ?? '';
+if (!$auth->is_logged_in() || !in_array($role, ['admin', 'barangay_admin', 'superadmin'], true)) {
     header("Location: ../php/login.php");
     exit();
 }
@@ -22,31 +23,37 @@ if (empty($my_brgy) && $user_id > 0) {
     $my_brgy = trim($res['barangay'] ?? '');
     $_SESSION['barangay'] = $my_brgy;
 }
-
+if (strcasecmp($my_brgy, 'Burol Main') === 0) {
+    $my_brgy = 'Burol';
+}
 $target_brgy = $my_brgy;
-$like_brgy   = '%' . $target_brgy . '%';
+$alt_brgy    = (strcasecmp($target_brgy, 'Burol') === 0) ? 'Burol Main' : $target_brgy;
 
 // 1. Fetch Archive Vault Incidents
-$query = "
-    SELECT i.id, i.barangay, i.incident_type, i.severity, i.latitude, i.longitude, i.created_at, i.image_path,
-    to_char(i.created_at, 'Mon DD, YYYY - HH12:MI AM') as date_str,
-    to_char(i.created_at, 'HH12:MI AM') as reported_time,
-    (SELECT to_char(il.created_at, 'HH12:MI AM') FROM incident_logs il WHERE il.incident_id = i.id AND (LOWER(il.log_message) LIKE '%on scene%' OR LOWER(il.log_message) LIKE '%on-scene%') ORDER BY il.created_at ASC LIMIT 1) as arrived_time,
-    (SELECT to_char(il.created_at, 'HH12:MI AM') FROM incident_logs il WHERE il.incident_id = i.id AND LOWER(il.log_message) LIKE '%resolved%' ORDER BY il.created_at DESC LIMIT 1) as resolved_time,
-    (SELECT trunc(extract(epoch FROM (il.created_at - i.created_at)) / 60)::int FROM incident_logs il WHERE il.incident_id = i.id AND LOWER(il.log_message) LIKE '%resolved%' ORDER BY il.created_at DESC LIMIT 1) as duration_minutes,
-    (SELECT string_agg(to_char(il.created_at, 'HH12:MI AM') || '|-|' || COALESCE(u.username, 'System') || '|-|' || il.log_message, '|||' ORDER BY il.created_at ASC, il.id ASC) 
-     FROM incident_logs il 
-     LEFT JOIN users u ON il.user_id = u.id 
-     WHERE il.incident_id = i.id) as all_logs,
-    (SELECT il.log_message FROM incident_logs il WHERE il.incident_id = i.id ORDER BY il.created_at ASC LIMIT 1) as initial_reporter_log
-    FROM incidents i
-    WHERE lower(i.status) IN ('archived', 'resolved') 
-      AND (lower(i.barangay) = lower(?) OR i.barangay ILIKE ?)
-    ORDER BY i.created_at DESC";
+if ($target_brgy !== '') {
+    $query = "
+        SELECT i.id, i.barangay, i.incident_type, i.severity, i.latitude, i.longitude, i.created_at, i.image_path,
+        to_char(i.created_at, 'Mon DD, YYYY - HH12:MI AM') as date_str,
+        to_char(i.created_at, 'HH12:MI AM') as reported_time,
+        (SELECT to_char(il.created_at, 'HH12:MI AM') FROM incident_logs il WHERE il.incident_id = i.id AND (LOWER(il.log_message) LIKE '%on scene%' OR LOWER(il.log_message) LIKE '%on-scene%') ORDER BY il.created_at ASC LIMIT 1) as arrived_time,
+        (SELECT to_char(il.created_at, 'HH12:MI AM') FROM incident_logs il WHERE il.incident_id = i.id AND LOWER(il.log_message) LIKE '%resolved%' ORDER BY il.created_at DESC LIMIT 1) as resolved_time,
+        (SELECT trunc(extract(epoch FROM (il.created_at - i.created_at)) / 60)::int FROM incident_logs il WHERE il.incident_id = i.id AND LOWER(il.log_message) LIKE '%resolved%' ORDER BY il.created_at DESC LIMIT 1) as duration_minutes,
+        (SELECT string_agg(to_char(il.created_at, 'HH12:MI AM') || '|-|' || COALESCE(u.username, 'System') || '|-|' || il.log_message, '|||' ORDER BY il.created_at ASC, il.id ASC) 
+         FROM incident_logs il 
+         LEFT JOIN users u ON il.user_id = u.id 
+         WHERE il.incident_id = i.id) as all_logs,
+        (SELECT il.log_message FROM incident_logs il WHERE il.incident_id = i.id ORDER BY il.created_at ASC LIMIT 1) as initial_reporter_log
+        FROM incidents i
+        WHERE lower(i.status) IN ('archived', 'resolved') 
+          AND (lower(trim(i.barangay)) = lower(?) OR lower(trim(i.barangay)) = lower(?))
+        ORDER BY i.created_at DESC";
 
-$stmt = $pdo->prepare($query);
-$stmt->execute([$target_brgy, $like_brgy]);
-$result = $stmt->fetchAll();
+    $stmt = $pdo->prepare($query);
+    $stmt->execute([$target_brgy, $alt_brgy]);
+    $result = $stmt->fetchAll();
+} else {
+    $result = [];
+}
 
 $incidents = [];
 $type_counts = [];
@@ -58,24 +65,28 @@ foreach ($result as $row) {
 }
 
 // 2. Fetch Rejection Audit Records & Breakdown
-$bin_query = "
-    SELECT i.id, i.barangay, i.incident_type, i.severity, i.latitude, i.longitude, i.created_at, i.image_path, i.admin_remarks,
-    to_char(i.created_at, 'Mon DD, YYYY - HH12:MI AM') as date_str,
-    sr.reason as spam_reason,
-    (SELECT il.log_message FROM incident_logs il WHERE il.incident_id = i.id ORDER BY il.created_at ASC LIMIT 1) as initial_reporter_log,
-    (SELECT string_agg(to_char(il.created_at, 'HH12:MI AM') || '|-|' || COALESCE(u.username, 'System') || '|-|' || il.log_message, '|||' ORDER BY il.created_at ASC, il.id ASC) 
-     FROM incident_logs il 
-     LEFT JOIN users u ON il.user_id = u.id 
-     WHERE il.incident_id = i.id) as all_logs
-    FROM incidents i
-    LEFT JOIN spam_reports sr ON sr.incident_id = i.id
-    WHERE lower(i.status) = 'rejected'
-      AND (lower(i.barangay) = lower(?) OR i.barangay ILIKE ?)
-    ORDER BY i.created_at DESC";
+if ($target_brgy !== '') {
+    $bin_query = "
+        SELECT i.id, i.barangay, i.incident_type, i.severity, i.latitude, i.longitude, i.created_at, i.image_path, i.admin_remarks,
+        to_char(i.created_at, 'Mon DD, YYYY - HH12:MI AM') as date_str,
+        sr.reason as spam_reason,
+        (SELECT il.log_message FROM incident_logs il WHERE il.incident_id = i.id ORDER BY il.created_at ASC LIMIT 1) as initial_reporter_log,
+        (SELECT string_agg(to_char(il.created_at, 'HH12:MI AM') || '|-|' || COALESCE(u.username, 'System') || '|-|' || il.log_message, '|||' ORDER BY il.created_at ASC, il.id ASC) 
+         FROM incident_logs il 
+         LEFT JOIN users u ON il.user_id = u.id 
+         WHERE il.incident_id = i.id) as all_logs
+        FROM incidents i
+        LEFT JOIN spam_reports sr ON sr.incident_id = i.id
+        WHERE lower(i.status) = 'rejected'
+          AND (lower(trim(i.barangay)) = lower(?) OR lower(trim(i.barangay)) = lower(?))
+        ORDER BY i.created_at DESC";
 
-$b_stmt = $pdo->prepare($bin_query);
-$b_stmt->execute([$target_brgy, $like_brgy]);
-$b_res = $b_stmt->fetchAll();
+    $b_stmt = $pdo->prepare($bin_query);
+    $b_stmt->execute([$target_brgy, $alt_brgy]);
+    $b_res = $b_stmt->fetchAll();
+} else {
+    $b_res = [];
+}
 
 $rejected_incidents = [];
 $rejection_categories = [
@@ -209,7 +220,7 @@ $pie_values   = json_encode(array_values($type_counts));
                                     </td>
                                     <td class="mobile-hide" style="text-align:center;">
                                         <div class="btn-action-group">
-                                            <button type="button" class="btn-table-icon bg-green" onclick="event.stopPropagation(); viewEvidence('<?php echo $safe_img; ?>', '<?php echo $safe_type; ?>', '<?php echo $safe_brgy; ?>')"><i class='bx bx-image'></i></button>
+                                            <button type="button" class="btn-table-icon bg-green" onclick="event.stopPropagation(); viewEvidence(<?= htmlspecialchars(json_encode($inc['image_path'] ?? ''), ENT_QUOTES, 'UTF-8') ?>, <?= htmlspecialchars(json_encode($inc['incident_type'] ?? ''), ENT_QUOTES, 'UTF-8') ?>, <?= htmlspecialchars(json_encode($inc['barangay'] ?? ''), ENT_QUOTES, 'UTF-8') ?>)"><i class='bx bx-image'></i></button>
                                             <button type="button" class="btn-table-icon bg-blue" data-logs="<?= htmlspecialchars($inc['all_logs'] ?? '', ENT_QUOTES, 'UTF-8') ?>" data-type="<?= htmlspecialchars($inc['incident_type'], ENT_QUOTES, 'UTF-8') ?>" onclick="event.stopPropagation(); openLogModal(this)"><i class='bx bx-list-ul'></i></button>
                                         </div>
                                     </td>
@@ -350,7 +361,7 @@ $pie_values   = json_encode(array_values($type_counts));
                                 </td>
                                 <td class="mobile-hide" style="text-align:center;">
                                     <div class="btn-action-group">
-                                        <button type="button" class="btn-table-icon bg-green" onclick="event.stopPropagation(); viewEvidence('<?php echo $safe_img; ?>', '<?php echo $safe_type; ?>', '<?php echo $safe_brgy; ?>')"><i class='bx bx-image'></i></button>
+                                        <button type="button" class="btn-table-icon bg-green" onclick="event.stopPropagation(); viewEvidence(<?= htmlspecialchars(json_encode($rinc['image_path'] ?? ''), ENT_QUOTES, 'UTF-8') ?>, <?= htmlspecialchars(json_encode($rinc['incident_type'] ?? ''), ENT_QUOTES, 'UTF-8') ?>, <?= htmlspecialchars(json_encode($rinc['barangay'] ?? ''), ENT_QUOTES, 'UTF-8') ?>)"><i class='bx bx-image'></i></button>
                                         <button type="button" class="btn-table-icon bg-blue" data-logs="<?= htmlspecialchars($rinc['all_logs'] ?? '', ENT_QUOTES, 'UTF-8') ?>" data-type="<?= htmlspecialchars($rinc['incident_type'], ENT_QUOTES, 'UTF-8') ?>" onclick="event.stopPropagation(); openLogModal(this)"><i class='bx bx-list-ul'></i></button>
                                         <button type="button" class="btn-table-icon bg-red" onclick="event.stopPropagation(); deleteArchived(<?php echo (int)$rinc['id']; ?>)" title="Delete record"><i class='bx bx-trash'></i></button>
                                     </div>

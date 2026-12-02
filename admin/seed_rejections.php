@@ -10,10 +10,10 @@ $END_TIME   = strtotime('2026-09-23 13:42:00');
 
 // 1. Fetch available barangays or fallback to official 75
 $barangays = [];
-$b_res = $conn->query("SELECT name FROM barangays ORDER BY name ASC");
-if ($b_res && $b_res->num_rows > 0) {
-    while ($r = $b_res->fetch_assoc()) {
-        $barangays[] = trim($r['name']);
+$b_res = $pdo->query("SELECT name FROM barangays ORDER BY name ASC");
+if ($b_res) {
+    foreach ($b_res->fetchAll(PDO::FETCH_COLUMN) as $name) {
+        $barangays[] = trim($name);
     }
 }
 if (empty($barangays)) {
@@ -37,9 +37,9 @@ if (empty($barangays)) {
 
 // 2. Fetch users
 $users = [];
-$u_res = $conn->query("SELECT id, username, first_name, last_name, barangay FROM users LIMIT 30");
+$u_res = $pdo->query("SELECT id, username, first_name, last_name, barangay FROM users LIMIT 30");
 if ($u_res) {
-    while ($u = $u_res->fetch_assoc()) { $users[] = $u; }
+    $users = $u_res->fetchAll();
 }
 if (empty($users)) {
     $users = [['id' => 1, 'username' => 'admin', 'first_name' => 'Drew', 'last_name' => 'Elona', 'barangay' => 'Burol']];
@@ -143,13 +143,26 @@ $rejection_templates = [
 
 echo "Purging old rejected records and seeding 500 rejected incidents...\n";
 
-$conn->begin_transaction();
+$pdo->beginTransaction();
 
 try {
     // Clean old rejected incidents to ensure exact 500 count
-    $conn->query("DELETE FROM spam_reports WHERE incident_id IN (SELECT id FROM incidents WHERE status IN ('rejected', 'spam', 'out_of_range'))");
-    $conn->query("DELETE FROM incident_logs WHERE incident_id IN (SELECT id FROM incidents WHERE status IN ('rejected', 'spam', 'out_of_range'))");
-    $conn->query("DELETE FROM incidents WHERE status IN ('rejected', 'spam', 'out_of_range')");
+    $pdo->exec("DELETE FROM spam_reports WHERE incident_id IN (SELECT id FROM incidents WHERE lower(status) IN ('rejected', 'spam', 'out_of_range'))");
+    $pdo->exec("DELETE FROM incident_logs WHERE incident_id IN (SELECT id FROM incidents WHERE lower(status) IN ('rejected', 'spam', 'out_of_range'))");
+    $pdo->exec("DELETE FROM incidents WHERE lower(status) IN ('rejected', 'spam', 'out_of_range')");
+
+    $inc_stmt = $pdo->prepare("
+        INSERT INTO incidents 
+            (reported_by, incident_type, severity, barangay, latitude, longitude, status, is_verified, verified_by, admin_remarks, backup_requested, created_at) 
+        VALUES (?, ?, 'Minor', ?, ?, ?, 'rejected', 0, NULL, ?, 0, ?)
+        RETURNING id
+    ");
+    $spam_stmt = $pdo->prepare("INSERT INTO spam_reports (incident_id, reason, created_at) VALUES (?, ?, ?)");
+    $log_stmt = $pdo->prepare("
+        INSERT INTO incident_logs (incident_id, user_id, log_message, created_at) VALUES 
+            (?, ?, ?, ?),
+            (?, ?, ?, ?)
+    ");
 
     for ($i = 0; $i < $TARGET_COUNT; $i++) {
         $created_ts = mt_rand($START_TIME, $END_TIME);
@@ -157,14 +170,14 @@ try {
         $rejected_ts = $created_ts + mt_rand(60, 300);
         $rejected_str = date('Y-m-d H:i:s', $rejected_ts);
 
-        $type = $conn->real_escape_string($incident_types[array_rand($incident_types)]);
-        $barangay = $conn->real_escape_string($barangays[$i % count($barangays)]);
+        $type = $incident_types[array_rand($incident_types)];
+        $barangay = $barangays[$i % count($barangays)];
 
         // Pick rejection category template
         $template = $rejection_templates[mt_rand(0, count($rejection_templates) - 1)];
         $category = $template['category'];
-        $citizen_text = $conn->real_escape_string($template['citizen_logs'][array_rand($template['citizen_logs'])]);
-        $custom_note  = $conn->real_escape_string($template['notes'][array_rand($template['notes'])]);
+        $citizen_text = $template['citizen_logs'][array_rand($template['citizen_logs'])];
+        $custom_note  = $template['notes'][array_rand($template['notes'])];
 
         $lat = 14.280000 + (mt_rand(0, 80000) / 1000000);
         $lng = 120.920000 + (mt_rand(0, 70000) / 1000000);
@@ -174,35 +187,29 @@ try {
 
         $officer_user = $users[array_rand($users)];
         $officer_name = trim(($officer_user['first_name'] ?? '') . ' ' . ($officer_user['last_name'] ?? '')) ?: ($officer_user['username'] ?? 'Officer');
-        $officer_brgy = !empty($officer_user['barangay']) ? "Brgy. " . $officer_user['barangay'] : "Command Center";
-        $officer_name_clean = $conn->real_escape_string($officer_name);
-        $officer_label = $conn->real_escape_string($officer_brgy);
+        $officer_label = !empty($officer_user['barangay']) ? "Brgy. " . $officer_user['barangay'] : "Command Center";
         $officer_id = (int)$officer_user['id'];
 
         // Exact pattern parsed by analytics.php: "Rejected by {Officer} ({Brgy}) [{Category}]: {Notes}"
-        $reject_summary = "Rejected by {$officer_name_clean} ({$officer_label}) [{$category}]: {$custom_note}";
+        $reject_summary = "Rejected by {$officer_name} ({$officer_label}) [{$category}]: {$custom_note}";
 
         // 1. Insert Rejected Incident
-        $sql_inc = "INSERT INTO incidents 
-            (reported_by, incident_type, severity, barangay, latitude, longitude, status, is_verified, verified_by, admin_remarks, backup_requested, created_at) 
-            VALUES ($reporter_id, '$type', 'Minor', '$barangay', $lat, $lng, 'rejected', 0, NULL, '$reject_summary', 0, '$created_str')";
-        $conn->query($sql_inc);
-        $inc_id = $conn->insert_id;
+        $inc_stmt->execute([$reporter_id, $type, $barangay, $lat, $lng, $reject_summary, $created_str]);
+        $inc_id = (int)$inc_stmt->fetchColumn();
 
         // 2. Insert Spam Report entry
-        $sql_spam = "INSERT INTO spam_reports (incident_id, reason, created_at) VALUES ($inc_id, '$reject_summary', '$rejected_str')";
-        $conn->query($sql_spam);
+        $spam_stmt->execute([$inc_id, $reject_summary, $rejected_str]);
 
         // 3. Insert Audit Timeline Logs
-        $sql_logs = "INSERT INTO incident_logs (incident_id, user_id, log_message, created_at) VALUES 
-            ($inc_id, $reporter_id, 'REPORTER LOG: $citizen_text', '$created_str'),
-            ($inc_id, $officer_id, 'Incident rejected as $category by $officer_name_clean ($officer_label). Notes: $custom_note', '$rejected_str')";
-        $conn->query($sql_logs);
+        $log_stmt->execute([
+            $inc_id, $reporter_id, "REPORTER LOG: $citizen_text", $created_str,
+            $inc_id, $officer_id, "Incident rejected as $category by $officer_name ($officer_label). Notes: $custom_note", $rejected_str,
+        ]);
     }
 
-    $conn->commit();
+    $pdo->commit();
     echo "SUCCESS: 500 rejected incidents, spam reports, and audit logs successfully inserted!\n";
 } catch (Throwable $e) {
-    $conn->rollback();
+    $pdo->rollBack();
     echo "ERROR: " . $e->getMessage() . "\n";
 }
