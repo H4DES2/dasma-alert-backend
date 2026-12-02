@@ -105,11 +105,10 @@ if ($envModel !== '') {
 }
 
 $preferredModels = [
-    'gemini-3.5-flash',
     'gemini-3.5-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-3-flash-preview',
     'gemini-3.0-flash',
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
 ];
 
 $modelsListUrl = "https://generativelanguage.googleapis.com/v1beta/models?key=" . urlencode($geminiApiKey);
@@ -128,12 +127,12 @@ if (!empty($modelsData['models']) && is_array($modelsData['models'])) {
         $methods = $m['supportedGenerationMethods'] ?? [];
         if (!in_array('generateContent', $methods, true)) continue;
         if (stripos($name, 'gemini') === false) continue;
-        // Skip retired 1.x / 2.0 models and specialized non-text models
-        if (preg_match('/^gemini-(1\.|2\.0)/i', $name)) continue;
+        // Skip retired 1.x / 2.x models and specialized non-text models
+        if (preg_match('/^gemini-(1\.|2\.)/i', $name)) continue;
         if (preg_match('/(image|tts|audio|live|embedding|aqa|vision|robotics|computer-use)/i', $name)) continue;
         $availableTextModels[] = $name;
     }
-    // Sort newest Gemini versions first (e.g. 3.5 > 3.0 > 2.5)
+    // Sort newest Gemini versions first (e.g. 3.5 > 3.0)
     usort($availableTextModels, function (string $a, string $b): int {
         preg_match('/gemini-(\d+(?:\.\d+)?)/i', $a, $ma);
         preg_match('/gemini-(\d+(?:\.\d+)?)/i', $b, $mb);
@@ -165,7 +164,7 @@ if (!empty($availableTextModels)) {
     }
 }
 
-$candidateModels = array_slice($candidateModels, 0, 6);
+$candidateModels = array_slice($candidateModels, 0, 5);
 $targetModel = $candidateModels[0] ?? 'gemini-3.5-flash-lite';
 $query = "
     SELECT 
@@ -253,9 +252,10 @@ $promptPayload = [
     ]
 ];
 
-$apiResponse = '';
-$httpStatus  = 0;
-$curlErr     = '';
+$apiResponse   = '';
+$httpStatus    = 0;
+$curlErr       = '';
+$attemptErrors = [];
 
 foreach ($candidateModels as $modelCandidate) {
     $targetModel = $modelCandidate;
@@ -277,19 +277,25 @@ foreach ($candidateModels as $modelCandidate) {
     if ($httpStatus === 200 && empty($curlErr)) {
         break;
     }
+
+    $dec = json_decode($apiResponse, true);
+    $errMsg = $dec['error']['message'] ?? ($curlErr ?: "HTTP {$httpStatus}");
+    $attemptErrors[] = "{$targetModel} (HTTP {$httpStatus}): {$errMsg}";
 }
 
 if ($httpStatus !== 200 || !empty($curlErr)) {
     $decodedErr = json_decode($apiResponse, true);
-    $apiErrMsg  = $decodedErr['error']['message'] ?? $curlErr ?: "HTTP {$httpStatus}";
+    $summaryErr = !empty($attemptErrors) ? implode(' | ', array_slice($attemptErrors, 0, 3)) : ($curlErr ?: "HTTP {$httpStatus}");
     echo json_encode([
-        'success'    => false,
-        'http_code'  => $httpStatus,
-        'model_used' => $targetModel,
-        'error'      => 'Gemini API call failed',
-        'message'    => "Gemini API call failed ({$targetModel} / HTTP {$httpStatus}): {$apiErrMsg}",
-        'curl_err'   => $curlErr,
-        'details'    => $decodedErr ?: $apiResponse
+        'success'          => false,
+        'http_code'        => $httpStatus,
+        'model_used'       => $targetModel,
+        'error'            => 'Gemini API call failed',
+        'message'          => "Gemini API failed — {$summaryErr}",
+        'attempts'         => $attemptErrors,
+        'available_models' => array_slice($availableTextModels, 0, 10),
+        'curl_err'         => $curlErr,
+        'details'          => $decodedErr ?: $apiResponse
     ]);
     exit();
 }
