@@ -105,10 +105,11 @@ if ($envModel !== '') {
 }
 
 $preferredModels = [
+    'gemini-3.5-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.0-flash',
     'gemini-2.5-flash',
     'gemini-2.5-flash-lite',
-    'gemini-2.0-flash',
-    'gemini-2.0-flash-lite',
 ];
 
 $modelsListUrl = "https://generativelanguage.googleapis.com/v1beta/models?key=" . urlencode($geminiApiKey);
@@ -127,21 +128,28 @@ if (!empty($modelsData['models']) && is_array($modelsData['models'])) {
         $methods = $m['supportedGenerationMethods'] ?? [];
         if (!in_array('generateContent', $methods, true)) continue;
         if (stripos($name, 'gemini') === false) continue;
-        // Skip specialized non-JSON/non-text models
+        // Skip retired 1.x / 2.0 models and specialized non-text models
+        if (preg_match('/^gemini-(1\.|2\.0)/i', $name)) continue;
         if (preg_match('/(image|tts|audio|live|embedding|aqa|vision|robotics|computer-use)/i', $name)) continue;
         $availableTextModels[] = $name;
     }
+    // Sort newest Gemini versions first (e.g. 3.5 > 3.0 > 2.5)
+    usort($availableTextModels, function (string $a, string $b): int {
+        preg_match('/gemini-(\d+(?:\.\d+)?)/i', $a, $ma);
+        preg_match('/gemini-(\d+(?:\.\d+)?)/i', $b, $mb);
+        $va = isset($ma[1]) ? (float)$ma[1] : 0.0;
+        $vb = isset($mb[1]) ? (float)$mb[1] : 0.0;
+        if ($va !== $vb) return $vb <=> $va;
+        $aFlash = stripos($a, 'flash') !== false ? 1 : 0;
+        $bFlash = stripos($b, 'flash') !== false ? 1 : 0;
+        return $bFlash <=> $aFlash;
+    });
 }
 
 if (!empty($availableTextModels)) {
     foreach ($preferredModels as $pm) {
         if (in_array($pm, $availableTextModels, true) && !in_array($pm, $candidateModels, true)) {
             $candidateModels[] = $pm;
-        }
-    }
-    foreach ($availableTextModels as $am) {
-        if (stripos($am, 'flash') !== false && !in_array($am, $candidateModels, true)) {
-            $candidateModels[] = $am;
         }
     }
     foreach ($availableTextModels as $am) {
@@ -157,8 +165,8 @@ if (!empty($availableTextModels)) {
     }
 }
 
-$candidateModels = array_slice($candidateModels, 0, 5);
-$targetModel = $candidateModels[0] ?? 'gemini-2.5-flash';
+$candidateModels = array_slice($candidateModels, 0, 6);
+$targetModel = $candidateModels[0] ?? 'gemini-3.5-flash-lite';
 $query = "
     SELECT 
         TRIM(barangay) AS barangay,
