@@ -104,9 +104,10 @@ define('TOKEN_EXPIRY', 3600);
 // ==========================================
 // --- DATABASE CONNECTION ---
 // ==========================================
+$sslMode = (DB_HOST === 'localhost' || DB_HOST === '127.0.0.1') ? 'prefer' : 'require';
 try {
     $pdo = new PDO(
-        "pgsql:host=" . DB_HOST . ";port=" . DB_PORT . ";dbname=" . DB_NAME . ";sslmode=require",
+        "pgsql:host=" . DB_HOST . ";port=" . DB_PORT . ";dbname=" . DB_NAME . ";sslmode=" . $sslMode,
         DB_USER, DB_PASS,
         [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
          PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
