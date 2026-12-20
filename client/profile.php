@@ -202,7 +202,7 @@ if (!empty($raw_photo) && $raw_photo !== 'NULL') {
                     
                     <div class="grid-cell full-width">
                         <label>Assigned Barangay</label>
-                        <select id="barangay" <?= ($current_role !== 'superadmin') ? 'disabled style="opacity:0.7;"' : '' ?>>
+                        <select id="barangay">
                             <option value="" disabled <?php echo empty($assigned_brgy) ? 'selected' : ''; ?>>Select a Barangay</option>
                             <?php
                             $b_res = $pdo->query("SELECT name FROM barangays WHERE lower(status) = 'active' ORDER BY name ASC");

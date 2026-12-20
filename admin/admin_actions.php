@@ -1769,7 +1769,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit();
         }
 
-        $barangay = ($role === 'superadmin' && !empty($barangay_raw)) ? $barangay_raw : ($user['barangay'] ?? null);
+        $barangay = !empty($barangay_raw) ? $barangay_raw : ($user['barangay'] ?? null);
 
         if (!empty($new_pwd)) {
             $hashed_pwd = password_hash($new_pwd, PASSWORD_DEFAULT);
